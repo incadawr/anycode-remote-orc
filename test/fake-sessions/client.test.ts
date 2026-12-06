@@ -9,7 +9,7 @@ import { Kernel } from '../../src/kernel/index.js';
 import { closeOrphans, ensureSession, sendStep } from '../../src/pipeline/session.js';
 import { approvePending } from '../../src/approver/index.js';
 
-it('uses MCP, deduplicates messages and refreshes a rotated token', async () => {
+it('uses MCP, deduplicates messages and reconnects after server restart with a rotated token', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orc-fake-'));
   const discovery = join(dir, 'discovery.json');
   const fake = new FakeSessions(discovery, async () => 'ok', ['/slot']);
@@ -22,8 +22,11 @@ it('uses MCP, deduplicates messages and refreshes a rotated token', async () => 
     const second = await client.call<{envelope: {messageId: string}}>('send_message', args);
     expect(second.envelope.messageId).toBe(first.envelope.messageId);
     expect(fake.deliveries).toEqual(['key']);
-    await fake.rotate();
+    await fake.restart();
     expect((await client.call<{sessions: unknown[]}>('list_sessions')).sessions).toHaveLength(1);
+    expect(await client.call<{status: string}>('wait_for_result', { sessionId: session.sessionId, messageId: first.envelope.messageId, timeoutMs: 1 })).toMatchObject({ status: 'done' });
+    await client.call('send_message', { ...args, payload: 'continue', idempotencyKey: 'next' });
+    expect(fake.deliveries).toEqual(['key', 'next']);
   } finally { await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
 });
 

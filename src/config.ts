@@ -13,7 +13,7 @@ export const configSchema = z.object({
   prompts: z.object({ executor: z.string().optional(), reviewer: z.string().optional(), rework: z.string().optional(), nudge: z.string().optional() }).prefault({}),
   checks: z.record(z.string(), z.object({ commands: z.array(z.object({ name: z.string(), cmd: z.string(), timeoutMin: z.number().positive().default(20) })), protectedPaths: z.array(z.string()).default([]) })),
   limits: z.object({ maxRework: z.number().int().nonnegative().default(2), maxInfraRetries: z.number().int().nonnegative().default(1), turnSoftMin: z.number().positive().default(30), turnHardMin: z.number().positive().default(60), probeIntervalSec: z.number().positive().default(30), healthyProbes: z.number().int().positive().default(3), revivePerMin: z.number().positive().default(1) }).prefault({}),
-  run: z.object({ until: z.string().default('07:30'), maxParallel: z.number().int().positive().default(1), graceMin: z.number().nonnegative().default(10) }).prefault({}),
+  run: z.object({ until: z.string().default('07:30'), maxParallel: z.number().int().positive().default(1), graceMin: z.number().nonnegative().default(10), tokensCap: z.number().nonnegative().optional(), usdCap: z.number().nonnegative().optional(), roleConcurrency: z.object({ executor: z.number().int().positive().optional(), reviewer: z.number().int().positive().optional() }).optional() }).prefault({}),
   web: z.object({ port: z.number().int().min(1).max(65535).default(8080) }).prefault({}),
 });
 export type Config = z.infer<typeof configSchema>;

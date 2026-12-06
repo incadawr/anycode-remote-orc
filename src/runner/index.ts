@@ -1,0 +1,53 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import type { Config } from '../config.js';
+import { Kernel, type Guard, type Phase } from '../kernel/index.js';
+import type { Clock } from '../util/clock.js';
+import type { Slots } from '../slots/index.js';
+import type { SessionsClient } from '../anycode/client.js';
+import { Pipeline } from '../pipeline/index.js';
+import { closeOrphans, sendStep } from '../pipeline/session.js';
+import { Doctor } from '../doctor/index.js';
+import { writeReport } from '../report/index.js';
+import { runWindow } from './window.js';
+
+export async function runQueue(db: DatabaseSync, kernel: Kernel, client: SessionsClient, slots: Slots, config: Config, clock: Clock, deadline: number): Promise<string> {
+  const runId = randomUUID(); db.prepare('INSERT INTO run (id, started_at, until) VALUES (?, ?, ?)').run(runId, clock.now(), deadline);
+  const paths = await slots.init(); paths.forEach((p, i) => kernel.registerSlot(`slot-${i + 1}`, p));
+  try { await closeOrphans(kernel, client); } catch (error) { kernel.journal('server_unreachable', { error: String(error) }); }
+  const pipeline = new Pipeline(db, kernel, client, slots, config, clock); const active = new Map<string, Promise<void>>();
+  const nextEligible = new Map<string, number>(); const doctor = new Doctor(db, clock, config); let nextProbe = 0;
+  const start = (id: string) => {
+    if (!active.has(id) && (nextEligible.get(id) ?? 0) <= clock.now()) {
+      const promise = pipeline.run(id).catch(e => kernel.journal('pipeline_error', { attemptId: id, error: String(e) })).finally(() => { active.delete(id); nextEligible.set(id, clock.now() + 1000); }); active.set(id, promise);
+    }
+  };
+  await runWindow(clock, deadline, async () => {
+    if (clock.now() >= nextProbe) { await doctor.probeAll(); nextProbe = clock.now() + config.limits.probeIntervalSec * 1000; }
+    const outstanding = db.prepare("SELECT id FROM attempt WHERE phase NOT IN ('done','failed') ORDER BY started_at").all() as Array<{ id: string }>;
+    for (const attempt of outstanding) if (active.size < Math.min(config.run.maxParallel, config.slots.count)) start(attempt.id);
+    const queued = db.prepare("SELECT id FROM task WHERE state = 'queued' ORDER BY priority DESC, created_at").all() as Array<{ id: string }>;
+    const unhealthy = db.prepare("SELECT id FROM provider WHERE state IN ('down', 'throttled', 'needs_owner')").all() as Array<{ id: string }>;
+    const used = db.prepare('SELECT tokens_used, usd_used FROM run WHERE id = ?').get(runId) as { tokens_used: number; usd_used: number };
+    const capped = (config.run.tokensCap !== undefined && used.tokens_used >= config.run.tokensCap) || (config.run.usdCap !== undefined && used.usd_used >= config.run.usdCap);
+    for (const task of queued) { if (capped || clock.now() >= deadline || active.size >= Math.min(config.run.maxParallel, config.slots.count) || unhealthy.some(p => p.id === config.roles.executor.provider)) break; const attempt = kernel.startAttempt(task.id, runId); if (attempt) start(attempt.attemptId); }
+    if (!active.size && !outstanding.length && (!queued.length || capped)) return false;
+    if (!active.size && !outstanding.length && !unhealthy.some(p => p.id === config.roles.executor.provider)) return false;
+    await Promise.race([...active.values(), clock.sleep(1000)]); return true;
+  });
+  if (active.size) {
+    const sessions = db.prepare("SELECT s.id, s.anycode_session_id, a.id AS attempt_id, a.lease, a.phase FROM session s JOIN attempt a ON a.id = s.attempt_id WHERE a.phase IN ('executing','reviewing') AND s.anycode_session_id IS NOT NULL").all() as Array<{ id: string; anycode_session_id: string; attempt_id: string; lease: number; phase: Phase }>;
+    for (const s of sessions) {
+      const guard: Guard = { attemptId: s.attempt_id, lease: s.lease, expectedPhase: s.phase };
+      try { await sendStep(kernel, client, guard, s.id, s.anycode_session_id, 'window-wrap', 'Wrap up and commit now.', 'steer'); } catch (e) { kernel.journal('wrap_failed', { error: String(e) }); }
+    }
+    await Promise.race([Promise.all([...active.values()]), clock.sleep(config.run.graceMin * 60_000)]);
+    pipeline.stop();
+    for (const s of sessions) if (active.has(s.attempt_id)) await client.call('cancel_turn', { sessionId: s.anycode_session_id }).catch(() => {});
+    await client.close().catch(() => {});
+    await Promise.all([...active.values()]);
+  }
+  db.prepare('UPDATE run SET ended_at = ? WHERE id = ?').run(clock.now(), runId);
+  await writeReport(db, config.dataDir);
+  return runId;
+}

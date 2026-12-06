@@ -47,6 +47,7 @@ export class FakeSessions {
     await writeFile(this.discovery, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, token: this.token }), { mode: 0o600 });
   }
   async rotate(): Promise<void> { this.token = randomUUID(); await this.publish(); }
+  async restart(): Promise<void> { await this.close(); this.token = randomUUID(); await this.start(); }
   async close(): Promise<void> { if (this.http) await new Promise<void>((resolve, reject) => this.http!.close(e => e ? reject(e) : resolve())); }
   private async call(name: string, args: Record<string, unknown>): Promise<unknown> {
     const id = String(args.sessionId ?? '');
@@ -77,7 +78,7 @@ export class FakeSessions {
       case 'wait_for_result': {
         const msg = this.messages.get(String(args.messageId ?? this.correlations.get(String(args.correlationId))));
         if (!msg || msg.sessionId !== id) throw new Error('Message unavailable');
-        return msg.state === 'done' ? { status: 'done', sessionId: id, messageId: msg.messageId, latestResult: msg.result } : { status: 'pending', sessionId: id, messageId: msg.messageId };
+        return msg.state === 'done' ? { status: 'done', sessionId: id, messageId: msg.messageId, latestResult: msg.result } : { status: msg.state === 'rejected' ? 'rejected' : 'pending', sessionId: id, messageId: msg.messageId };
       }
       case 'get_session_status': return session ?? {};
       case 'get_session_result': return { latestResult: session?.latestResult };
@@ -88,7 +89,7 @@ export class FakeSessions {
         if (this.approvals[index]!.answerable === false) return { status: 'not_answerable' };
         this.approvals.splice(index, 1); return { status: 'answered', decision: args.decision };
       }
-      case 'cancel_turn': if (session) session.running = false; for (let i = this.approvals.length - 1; i >= 0; i--) if (this.approvals[i]!.sessionId === id) this.approvals.splice(i, 1); return { cancelled: !!session };
+      case 'cancel_turn': if (session) session.running = false; for (const msg of this.messages.values()) if (msg.sessionId === id && msg.state === 'pending') msg.state = 'rejected'; for (let i = this.approvals.length - 1; i >= 0; i--) if (this.approvals[i]!.sessionId === id) this.approvals.splice(i, 1); return { cancelled: !!session };
       case 'close_session': this.sessions.delete(id); return {};
       default: throw new Error('Unknown tool');
     }

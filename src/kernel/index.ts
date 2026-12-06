@@ -32,6 +32,26 @@ export class Kernel {
     if (row) this.db.prepare('INSERT OR IGNORE INTO approval (id, session_id, anycode_approval_id, tool, summary, decision, rule, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(randomUUID(), row.id, approvalId, tool, summary, decision, rule, this.clock.now());
   }
+  incidentAttempt(provider: string, attemptId: string, revived: boolean): void {
+    transaction(this.db, () => {
+      const row = this.db.prepare('SELECT id, affected_attempts, revived FROM incident WHERE provider = ? ORDER BY started_at DESC LIMIT 1').get(provider) as { id: string; affected_attempts: string; revived: string } | undefined;
+      if (!row) return;
+      const affected = JSON.parse(row.affected_attempts) as string[]; const recovered = JSON.parse(row.revived) as string[];
+      if (!affected.includes(attemptId)) affected.push(attemptId);
+      if (revived && !recovered.includes(attemptId)) recovered.push(attemptId);
+      this.db.prepare('UPDATE incident SET affected_attempts = ?, revived = ? WHERE id = ?').run(JSON.stringify(affected), JSON.stringify(recovered), row.id);
+    });
+  }
+  recordUsage(guard: Guard, messageId: string, tokens: number, usd: number): void {
+    if (!Number.isSafeInteger(tokens) || tokens < 0 || !Number.isFinite(usd) || usd < 0) throw new Error('Invalid usage');
+    transaction(this.db, () => {
+      if (!this.guarded(guard)) throw new Error('Stale usage guard');
+      const a = this.db.prepare('SELECT run_id FROM attempt WHERE id = ?').get(guard.attemptId) as { run_id: string | null };
+      if (!a.run_id) return;
+      const inserted = this.db.prepare('INSERT OR IGNORE INTO usage_record (message_id, run_id, tokens, usd) VALUES (?, ?, ?, ?)').run(messageId, a.run_id, tokens, usd);
+      if (inserted.changes) this.db.prepare('UPDATE run SET tokens_used = tokens_used + ?, usd_used = usd_used + ? WHERE id = ?').run(tokens, usd, a.run_id);
+    });
+  }
 
   importTask(task: { id: string; title: string; body: string; priority: number; deps: string[]; checksProfile: string }): void {
     if (!/^[A-Za-z0-9._-]+$/.test(task.id) || !task.title || task.deps.includes(task.id)) throw new Error('Invalid task');
