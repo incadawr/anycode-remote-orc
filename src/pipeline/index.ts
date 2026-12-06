@@ -30,11 +30,28 @@ export class Pipeline {
     const guard = this.guard(a); const config = this.config.roles[role];
     const remote = await ensureSession(this.kernel, this.client, guard, role, config, a.path);
     const local = this.kernel.sessionIntent(guard, role, config.engine, config.model).id;
-    const message = await sendStep(this.kernel, this.client, guard, local, remote, step, prompt, 'next_turn');
+    let message = await sendStep(this.kernel, this.client, guard, local, remote, step, prompt, 'next_turn');
+    let since = this.clock.now(); let hardSince = since; let soft = false;
+    let fingerprint = `${await git(a.path, 'rev-parse', 'HEAD')}\n${await git(a.path, 'status', '--porcelain', '--untracked-files=all')}`;
     for (;;) {
-      await approvePending(this.client, this.kernel, remote, role, this.config.approvals);
+      const approvals = await approvePending(this.client, this.kernel, remote, role, this.config.approvals);
       const result = await this.client.call<{status: string; latestResult?: { publicAnswer?: string; terminalReason?: string }}>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1000 });
-      if (result.status === 'pending') continue;
+      if (result.status === 'pending') {
+        const next = `${await git(a.path, 'rev-parse', 'HEAD')}\n${await git(a.path, 'status', '--porcelain', '--untracked-files=all')}`;
+        if (next !== fingerprint || approvals) { since = this.clock.now(); soft = false; fingerprint = next; }
+        const provider = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(config.provider) as { state: string } | undefined;
+        if (provider?.state === 'down') { since = this.clock.now(); hardSince = since; await this.clock.sleep(1000); continue; }
+        const elapsed = this.clock.now() - since;
+        if (this.clock.now() - hardSince >= this.config.limits.turnHardMin * 60_000) {
+          await this.client.call('cancel_turn', { sessionId: remote });
+          if (!this.kernel.infraRetry(guard, Math.min(1, this.config.limits.maxInfraRetries))) { this.kernel.park(guard, 'hard_timeout'); throw new Error('hard_timeout'); }
+          message = await sendStep(this.kernel, this.client, guard, local, remote, `${step}-continue`, 'Continue the previous task and finish.', 'next_turn');
+          since = this.clock.now(); hardSince = since; soft = false;
+        } else if (!soft && elapsed >= this.config.limits.turnSoftMin * 60_000) {
+          await sendStep(this.kernel, this.client, guard, local, remote, `${step}-nudge`, 'Wrap up and commit your work.', 'steer'); soft = true;
+        }
+        await this.clock.sleep(100); continue;
+      }
       if (result.status !== 'done' || result.latestResult?.terminalReason !== 'completed') throw new Error(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
       return result.latestResult.publicAnswer ?? '';
     }

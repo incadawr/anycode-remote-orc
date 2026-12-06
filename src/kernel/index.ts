@@ -142,6 +142,18 @@ export class Kernel {
     });
   }
 
+  infraRetry(guard: Guard, maximum: number): boolean {
+    return transaction(this.db, () => {
+      if (!this.guarded(guard)) throw new Error('Stale retry guard');
+      const a = this.db.prepare('SELECT task_id FROM attempt WHERE id = ?').get(guard.attemptId) as { task_id: string };
+      const t = this.db.prepare('SELECT infra_retries_used FROM task WHERE id = ?').get(a.task_id) as { infra_retries_used: number };
+      if (t.infra_retries_used >= maximum) return false;
+      this.db.prepare('UPDATE task SET infra_retries_used = infra_retries_used + 1, updated_at = ? WHERE id = ?').run(this.clock.now(), a.task_id);
+      this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'watchdog', 'hard_timeout', '{}')").run(this.clock.now(), a.task_id, guard.attemptId);
+      return true;
+    });
+  }
+
   private guarded(guard: Guard): boolean {
     const row = this.db.prepare('SELECT a.lease AS attempt_lease, a.phase, t.lease AS task_lease FROM attempt a JOIN task t ON t.id = a.task_id WHERE a.id = ?').get(guard.attemptId) as { attempt_lease: number; task_lease: number; phase: string } | undefined;
     return !!row && row.attempt_lease === guard.lease && row.task_lease === guard.lease && row.phase === guard.expectedPhase;
