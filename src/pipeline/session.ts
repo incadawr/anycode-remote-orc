@@ -13,10 +13,10 @@ export async function ensureSession(kernel: Kernel, client: SessionsClient, guar
   };
   let sessionId = await find();
   if (!sessionId) {
-    if (intent.state !== 'prepared') throw new Error('Session creation remains unknown; refusing duplicate creation');
-    kernel.markCreating(guard, intent.id);
+    if (intent.state === 'prepared') kernel.markCreating(guard, intent.id);
+    else if (intent.state !== 'creating') throw new Error('Invalid session creation state');
     try {
-      const created = await client.call<{ sessionId: string }>('create_session', { workspace, ...role, handle: intent.handle });
+      const created = await client.call<{ sessionId: string }>('create_session', { workspace, engine: role.engine, ...(role.model ? { model: role.model } : {}), ...(role.effort ? { effort: role.effort } : {}), handle: intent.handle });
       sessionId = created.sessionId;
     } catch (error) {
       if (!(error instanceof DeliveryUnknownError)) throw error;
@@ -26,6 +26,18 @@ export async function ensureSession(kernel: Kernel, client: SessionsClient, guar
   }
   kernel.bindSession(guard, intent.id, sessionId);
   return sessionId;
+}
+
+export async function closeOrphans(kernel: Kernel, client: SessionsClient): Promise<void> {
+  const known = kernel.referencedSessions();
+  const { sessions } = await client.call<{ sessions: Array<{ sessionId: string; handle?: string; state?: string }> }>('list_sessions');
+  for (const session of sessions) {
+    if (!session.handle?.startsWith(kernel.handlePrefix) || known.ids.has(session.sessionId) || known.handles.has(session.handle) || session.state !== 'idle') continue;
+    try {
+      await client.call('close_session', { sessionId: session.sessionId });
+      kernel.journal('orphan_closed', { sessionId: session.sessionId, handle: session.handle });
+    } catch (error) { kernel.journal('orphan_close_failed', { sessionId: session.sessionId, error: String(error) }); }
+  }
 }
 
 export async function sendStep(kernel: Kernel, client: SessionsClient, guard: Guard, localSessionId: string, remoteSessionId: string, step: string, payload: string, mode: 'next_turn' | 'steer'): Promise<string> {

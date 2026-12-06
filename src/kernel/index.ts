@@ -15,7 +15,16 @@ const allowed: Record<Phase, readonly Phase[]> = {
 export class Kernel {
   private readonly db: DatabaseSync;
   private readonly clock: Clock;
-  constructor(db: DatabaseSync, clock: Clock) { this.db = db; this.clock = clock; }
+  readonly handlePrefix: string;
+  constructor(db: DatabaseSync, clock: Clock, instance = 'orc-1') { this.db = db; this.clock = clock; this.handlePrefix = `orc-${createHash('sha256').update(instance).digest('hex').slice(0, 10)}-`; }
+
+  referencedSessions(): { ids: Set<string>; handles: Set<string> } {
+    const rows = this.db.prepare('SELECT id, anycode_session_id FROM session WHERE state != ?').all('ended') as Array<{ id: string; anycode_session_id: string | null }>;
+    return { ids: new Set(rows.flatMap(r => r.anycode_session_id ? [r.anycode_session_id] : [])), handles: new Set(rows.map(r => `${this.handlePrefix}${r.id}`)) };
+  }
+  journal(type: string, data: unknown): void {
+    this.db.prepare("INSERT INTO event (ts, source, type, data_json) VALUES (?, 'kernel', ?, ?)").run(this.clock.now(), type, JSON.stringify(data));
+  }
 
   importTask(task: { id: string; title: string; body: string; priority: number; deps: string[]; checksProfile: string }): void {
     if (!/^[A-Za-z0-9._-]+$/.test(task.id) || !task.title || task.deps.includes(task.id)) throw new Error('Invalid task');
@@ -91,7 +100,7 @@ export class Kernel {
     return transaction(this.db, () => {
       if (!this.guarded(guard)) throw new Error('Stale session guard');
       const id = createHash('sha256').update(`${guard.attemptId}\0${guard.lease}\0${role}`).digest('hex').slice(0, 40);
-      const handle = `orc-${id}`;
+      const handle = `${this.handlePrefix}${id}`;
       this.db.prepare("INSERT OR IGNORE INTO session (id, attempt_id, role, engine, model, state, created_at) VALUES (?, ?, ?, ?, ?, 'prepared', ?)")
         .run(id, guard.attemptId, role, engine, model ?? null, this.clock.now());
       const row = this.db.prepare('SELECT anycode_session_id, state FROM session WHERE id = ?').get(id) as { anycode_session_id: string | null; state: string };
