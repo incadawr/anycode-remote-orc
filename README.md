@@ -13,6 +13,8 @@ restarts and model provider outages, and writes a report you can verify in the m
 
 Status: early build. Design: [docs/SPEC.md](docs/SPEC.md).
 
+See [setup](docs/setup.md) for installation, server configuration and the dashboard tunnel.
+
 ## Requirements
 
 Linux or macOS, Node.js 22.13+, pnpm 10, git, a running AnyCode server (`apps/server` of the AnyCode repo).

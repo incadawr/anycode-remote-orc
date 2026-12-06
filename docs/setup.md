@@ -1,0 +1,60 @@
+# Setup on Ubuntu
+
+Install Git, Node.js 22.13 or newer and pnpm 10. Build the AnyCode server from its source checkout, then build this project:
+
+```sh
+pnpm --ignore-workspace install
+pnpm --ignore-workspace build
+```
+
+Copy `examples/orc.config.json` to `orc.config.json` and edit the repository, slot, discovery and provider settings. Configure provider credentials through environment variables in the AnyCode server's environment. Keep local secrets out of Git. The repository must already have the base branch and a Git author configured for commits.
+
+Create the fixed worktrees and print the project entries for the AnyCode server configuration:
+
+```sh
+node dist/cli.js init-slots
+node dist/cli.js server-projects
+```
+
+Copy the printed array to the server's `projects` setting and enable external approvals. Configure the server's provider connections and ensure the discovery file is private. See the AnyCode server documentation for its installation and configuration.
+
+Create user units under `~/.config/systemd/user/`, adapting the paths and environment to the installation. For example, `anycode-server.service`:
+
+```ini
+[Unit]
+Description=AnyCode server
+
+[Service]
+ExecStart=/usr/bin/node /opt/anycode/apps/server/dist/server.js --config %h/.config/anycode/server.json
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+And `orc.service`:
+
+```ini
+[Unit]
+Description=AnyCode task orchestrator
+After=anycode-server.service
+Requires=anycode-server.service
+
+[Service]
+WorkingDirectory=/opt/orc
+ExecStart=/usr/bin/node /opt/orc/dist/cli.js run
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload` and start the services with `systemctl --user enable --now anycode-server.service orc.service`. A user service needs a running user manager; enable lingering if it must remain active after logout.
+
+Import Markdown tasks with `node dist/cli.js import ./tasks`, then use `status` and `report` to inspect the queue. The dashboard listens on loopback only. From another machine, connect through a tunnel:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 user@host
+```
+
+Open `http://127.0.0.1:8080` locally. Ready branches require a human merge.
