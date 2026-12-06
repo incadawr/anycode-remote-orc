@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
@@ -265,3 +266,28 @@ it("shows help without config, writes reports, and parks when the session server
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
   }
 }, 30_000);
+
+it("migrates existing message intents to retain public answers", async () => {
+  const root = await mkdtemp(join(tmpdir(), "orc-migration-"));
+  const path = join(root, "old.db");
+  try {
+    const old = new DatabaseSync(path);
+    old.exec(
+      "CREATE TABLE message_intent (key TEXT PRIMARY KEY, session_id TEXT NOT NULL, attempt_id TEXT NOT NULL, lease INTEGER NOT NULL, step TEXT NOT NULL, payload TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL, message_id TEXT, created_at INTEGER NOT NULL)",
+    );
+    old.exec(
+      "INSERT INTO message_intent VALUES ('key','session','attempt',1,'execute','work','next_turn','delivered','message',0)",
+    );
+    old.close();
+    const migrated = openDb(path);
+    expect(migrated.prepare("SELECT state, public_answer FROM message_intent WHERE key = 'key'").get()).toMatchObject({
+      state: "delivered",
+      public_answer: null,
+    });
+    migrated.close();
+    const reopened = openDb(path);
+    reopened.close();
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
