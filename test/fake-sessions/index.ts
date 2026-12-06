@@ -82,8 +82,13 @@ export class FakeSessions {
       case 'get_session_status': return session ?? {};
       case 'get_session_result': return { latestResult: session?.latestResult };
       case 'list_pending_approvals': return { approvals: this.approvals.filter(a => a.sessionId === id), truncated: false };
-      case 'answer_approval': return { status: 'answered' };
-      case 'cancel_turn': if (session) session.running = false; return { cancelled: !!session };
+      case 'answer_approval': {
+        const index = this.approvals.findIndex(a => a.sessionId === id && a.approvalId === args.approvalId);
+        if (index < 0) return { status: 'not_found' };
+        if (this.approvals[index]!.answerable === false) return { status: 'not_answerable' };
+        this.approvals.splice(index, 1); return { status: 'answered', decision: args.decision };
+      }
+      case 'cancel_turn': if (session) session.running = false; for (let i = this.approvals.length - 1; i >= 0; i--) if (this.approvals[i]!.sessionId === id) this.approvals.splice(i, 1); return { cancelled: !!session };
       case 'close_session': this.sessions.delete(id); return {};
       default: throw new Error('Unknown tool');
     }

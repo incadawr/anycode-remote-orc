@@ -7,6 +7,7 @@ import { FakeSessions } from './index.js';
 import { openDb } from '../../src/kernel/db.js';
 import { Kernel } from '../../src/kernel/index.js';
 import { ensureSession, sendStep } from '../../src/pipeline/session.js';
+import { approvePending } from '../../src/approver/index.js';
 
 it('uses MCP, deduplicates messages and refreshes a rotated token', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orc-fake-'));
@@ -24,6 +25,22 @@ it('uses MCP, deduplicates messages and refreshes a rotated token', async () => 
     await fake.rotate();
     expect((await client.call<{sessions: unknown[]}>('list_sessions')).sessions).toHaveLength(1);
   } finally { await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('denies unmatched and human-only approvals and journals the outcomes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orc-approvals-')); const discovery = join(dir, 'discovery');
+  const fake = new FakeSessions(discovery, async () => undefined, ['/slot']); const client = new SessionsClient(discovery); const db = openDb(':memory:');
+  const kernel = new Kernel(db, { now: () => 1, sleep: async () => {} });
+  try {
+    await fake.start(); const session = await client.call<{sessionId: string}>('create_session', { workspace: '/slot' });
+    fake.approvals.push({ sessionId: session.sessionId, approvalId: 'one', tool: 'Bash', description: 'command', answerable: true });
+    await approvePending(client, kernel, session.sessionId, 'reviewer', []);
+    fake.approvals.push({ sessionId: session.sessionId, approvalId: 'two', tool: 'AskUserQuestion', description: 'question', answerable: false });
+    await approvePending(client, kernel, session.sessionId, 'reviewer', []);
+    expect(fake.approvals).toHaveLength(0);
+    const rows = db.prepare("SELECT data_json FROM event WHERE type = 'approval'").all() as Array<{data_json: string}>;
+    expect(rows.map(row => JSON.parse(row.data_json).decision)).toEqual(['deny', 'deny']);
+  } finally { db.close(); await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it('reconciles an existing session by deterministic handle after a lost response', async () => {

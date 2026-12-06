@@ -27,6 +27,11 @@ export class Kernel {
   journal(type: string, data: unknown): void {
     this.db.prepare("INSERT INTO event (ts, source, type, data_json) VALUES (?, 'kernel', ?, ?)").run(this.clock.now(), type, JSON.stringify(data));
   }
+  recordApproval(remoteId: string, approvalId: string, tool: string, summary: string, decision: string, rule: string | null): void {
+    const row = this.db.prepare('SELECT id FROM session WHERE anycode_session_id = ?').get(remoteId) as { id: string } | undefined;
+    if (row) this.db.prepare('INSERT OR IGNORE INTO approval (id, session_id, anycode_approval_id, tool, summary, decision, rule, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(randomUUID(), row.id, approvalId, tool, summary, decision, rule, this.clock.now());
+  }
 
   importTask(task: { id: string; title: string; body: string; priority: number; deps: string[]; checksProfile: string }): void {
     if (!/^[A-Za-z0-9._-]+$/.test(task.id) || !task.title || task.deps.includes(task.id)) throw new Error('Invalid task');

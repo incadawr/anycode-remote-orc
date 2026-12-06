@@ -10,6 +10,7 @@ export async function approvePending(client: SessionsClient, kernel: Kernel, ses
     const result = approval.answerable
       ? await client.call('answer_approval', { sessionId, approvalId: approval.approvalId, decision })
       : await client.call('cancel_turn', { sessionId });
+    kernel.recordApproval(sessionId, approval.approvalId, approval.tool, approval.description, decision, index >= 0 ? String(index) : null);
     kernel.journal('approval', { sessionId, approvalId: approval.approvalId, tool: approval.tool, summary: approval.description, decision, rule: index >= 0 ? index : null, answerable: approval.answerable, result });
   }
   return approvals.length;
