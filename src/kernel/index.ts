@@ -39,6 +39,20 @@ export class Kernel {
     this.db.prepare('INSERT INTO slot (id, path) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET path = excluded.path WHERE slot.attempt_id IS NULL').run(id, path);
   }
 
+  ownerAction(taskId: string, action: 'requeue' | 'park' | 'cancel'): void {
+    transaction(this.db, () => {
+      const task = this.db.prepare('SELECT state FROM task WHERE id = ?').get(taskId) as { state: string } | undefined;
+      if (!task) throw new Error('Task not found');
+      if (action === 'requeue' && !['parked', 'blocked', 'cancelled'].includes(task.state)) throw new Error('Task is not requeueable');
+      const now = this.clock.now();
+      this.db.prepare("UPDATE attempt SET phase = 'failed', ended_at = ?, end_reason = ? WHERE task_id = ? AND ended_at IS NULL").run(now, action, taskId);
+      this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id IN (SELECT id FROM attempt WHERE task_id = ?)').run(taskId);
+      this.db.prepare('UPDATE task SET state = ?, lease = lease + 1, rework_used = CASE WHEN ? = ? THEN 0 ELSE rework_used END, infra_retries_used = CASE WHEN ? = ? THEN 0 ELSE infra_retries_used END, updated_at = ? WHERE id = ?')
+        .run(action === 'requeue' ? 'queued' : action === 'cancel' ? 'cancelled' : 'parked', action, 'requeue', action, 'requeue', now, taskId);
+      this.db.prepare("INSERT INTO event (ts, task_id, source, type, data_json) VALUES (?, ?, 'owner', ?, '{}')").run(now, taskId, action);
+    });
+  }
+
   startAttempt(taskId: string): Guard | undefined {
     return transaction(this.db, () => {
       const task = this.db.prepare('SELECT state, lease, deps FROM task WHERE id = ?').get(taskId) as { state: string; lease: number; deps: string } | undefined;
