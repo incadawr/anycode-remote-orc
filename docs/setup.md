@@ -60,3 +60,7 @@ ssh -L 8080:127.0.0.1:8080 user@host
 Open `http://127.0.0.1:8080` locally. Ready branches require a human merge.
 
 Session creation is recorded before calling the server. After a lost response the orchestrator searches for the deterministic instance handle, and retries creation if it cannot find one. It closes idle, unreferenced sessions bearing its instance prefix when reconciling. The server does not provide an atomic creation key or guarantee handle assignment, so a rare unidentifiable orphan can remain after a lost response. Message delivery with an unknown outcome is not blindly repeated.
+
+Check commands receive only `PATH`, `HOME`, `LANG` and explicit values from the check profile’s `env` object. Configure any additional required values there; provider credentials should remain in the server environment. A provider probe is recommended; without one, failures expire after the configured probe interval.
+
+Only one `orc run` may hold a data directory at a time. Owner park and cancel fence the attempt immediately; its slot stays reserved until its running work and sessions have stopped.

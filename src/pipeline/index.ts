@@ -9,7 +9,7 @@ import { Kernel, type Guard, type Phase } from '../kernel/index.js';
 import type { Clock } from '../util/clock.js';
 import { SessionsClient } from '../anycode/client.js';
 import { Slots } from '../slots/index.js';
-import { approvePending } from '../approver/index.js';
+import { approvePending, NeedsHumanError } from '../approver/index.js';
 import { assertCleanHead, protectedChanges, runCheck } from './checks.js';
 import { parseReview } from './review.js';
 import { ensureSession, sendStep } from './session.js';
@@ -17,6 +17,11 @@ import { Doctor } from '../doctor/index.js';
 
 const exec = promisify(execFile);
 async function git(cwd: string, ...args: string[]) { return (await exec('git', args, { cwd, maxBuffer: 8 * 1024 * 1024 })).stdout.trim(); }
+export function failureSignature(name: string, exitCode: number | null, log: string): string {
+  const line = log.split('\n').find(line => /\b(error|failed|failure|exception|fatal|assertion)\b/i.test(line));
+  const detail = line?.trim() || createHash('sha256').update(log.slice(-8192)).digest('hex').slice(0, 16);
+  return `${name}: exit ${exitCode ?? 'signal'}: ${detail}`;
+}
 async function progressFingerprint(cwd: string): Promise<string> {
   const hash = createHash('sha256'); hash.update(await git(cwd, 'rev-parse', 'HEAD')); hash.update(await git(cwd, 'diff', '--binary', 'HEAD'));
   const files = await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z');
@@ -25,7 +30,7 @@ async function progressFingerprint(cwd: string): Promise<string> {
   }
   return hash.digest('hex');
 }
-type Attempt = { id: string; task_id: string; n: number; lease: number; phase: Phase; base_sha: string | null; start_sha: string | null; head_sha: string | null; branch: string | null; path: string; title: string; body_md: string; checks_profile: string; rework_used: number };
+type Attempt = { end_reason: string | null; id: string; task_id: string; n: number; lease: number; phase: Phase; base_sha: string | null; start_sha: string | null; head_sha: string | null; branch: string | null; path: string; title: string; body_md: string; checks_profile: string; rework_used: number };
 export class TurnFailure extends Error {}
 
 export class Pipeline {
@@ -34,6 +39,7 @@ export class Pipeline {
   private readonly doctor: Doctor;
   private readonly stopping = new AbortController();
   stop(): void { this.stopping.abort(); }
+  private readonly attemptSignals = new Map<string, AbortController>();
   private readonly roleActive = { executor: 0, reviewer: 0 };
   private readonly roleWaiters: Record<'executor' | 'reviewer', Array<() => void>> = { executor: [], reviewer: [] };
   constructor(db: DatabaseSync, kernel: Kernel, client: SessionsClient, slots: Slots, config: Config, clock: Clock, doctor?: Doctor) { this.db = db; this.kernel = kernel; this.client = client; this.slots = slots; this.config = config; this.clock = clock; this.doctor = doctor ?? new Doctor(db, clock, config); }
@@ -56,17 +62,18 @@ export class Pipeline {
     finally { const next = this.roleWaiters[role].shift(); if (next) next(); else this.roleActive[role]--; }
   }
   private async doTurn(a: Attempt, role: 'executor' | 'reviewer', step: string, prompt: string): Promise<string> {
-    if (this.stopping.signal.aborted) throw new Error('run window ended');
-    const guard = this.guard(a); const config = this.config.roles[role];
+    if (this.stopping.signal.aborted || this.attemptSignals.get(a.id)?.signal.aborted) throw new Error('run stopped or fenced');
+    const guard = this.guard(a); const config = this.config.roles[role]; const originalStep = step;
     const health = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(config.provider) as { state: string } | undefined;
-    if (health?.state === 'down') { this.move(a, 'suspended', 'provider down'); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
+    if (health?.state === 'down') { this.move(a, 'suspended', `provider down; step=${originalStep}`); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
     const remote = await ensureSession(this.kernel, this.client, guard, role, config, a.path);
     const local = this.kernel.sessionIntent(guard, role, config.engine, config.model).id;
-    const revivals = this.db.prepare("SELECT COUNT(*) AS n FROM event WHERE attempt_id = ? AND type = 'transition' AND json_extract(data_json, '$.from') = 'suspended'").get(a.id) as { n: number };
+    const revivals = this.db.prepare("SELECT COUNT(*) AS n FROM event WHERE attempt_id = ? AND type = 'transition' AND json_extract(data_json, '$.to') = 'suspended' AND json_extract(data_json, '$.reason') LIKE ?").get(a.id, `%step=${originalStep}`) as { n: number };
     if (revivals.n && this.db.prepare('SELECT key FROM message_intent WHERE attempt_id = ? AND step = ?').get(a.id, step)) { step = `${step}-revive-${revivals.n}`; prompt = `Continue the previous task.\n\n${prompt}`; }
-    let message = await sendStep(this.kernel, this.client, guard, local, remote, step, prompt, 'next_turn');
+    let messageStep = step; let messagePrompt = prompt;
+    let message = await sendStep(this.kernel, this.client, guard, local, remote, messageStep, messagePrompt, 'next_turn');
     const continued = this.db.prepare('SELECT key FROM message_intent WHERE attempt_id = ? AND step = ?').get(a.id, `${step}-continue`);
-    if (continued) message = await sendStep(this.kernel, this.client, guard, local, remote, `${step}-continue`, 'Continue the previous task and finish.', 'next_turn');
+    if (continued) { messageStep = `${step}-continue`; messagePrompt = 'Continue the previous task and finish.'; message = await sendStep(this.kernel, this.client, guard, local, remote, messageStep, messagePrompt, 'next_turn'); }
     this.kernel.sessionState(guard, local, 'running');
     const messageTime = this.db.prepare('SELECT created_at FROM message_intent WHERE message_id = ?').get(message) as { created_at: number } | undefined;
     let since = messageTime?.created_at ?? this.clock.now(); let hardSince = since;
@@ -74,14 +81,16 @@ export class Pipeline {
     let soft = nudgeCount > 0;
     let fingerprint = await progressFingerprint(a.path);
     for (;;) {
-      if (this.stopping.signal.aborted) throw new Error('run window ended');
-      const approvals = await approvePending(this.client, this.kernel, remote, role, this.config.approvals);
+      if (this.stopping.signal.aborted || this.attemptSignals.get(a.id)?.signal.aborted) throw new Error('run stopped or fenced');
+      let approvals: number;
+      try { approvals = await approvePending(this.client, this.kernel, remote, role, this.config.approvals); }
+      catch (error) { if (error instanceof NeedsHumanError) this.kernel.park(guard, 'needs_human'); throw error; }
       type TurnResult = { status: string; latestResult?: { publicAnswer?: string; terminalReason?: string; usage?: { totalTokens?: number; usd?: number }; source?: string; requestId?: string; deliveredMessageIds?: string[] } };
-      let result: TurnResult;
+      let result: TurnResult; let unavailable = false;
       try { result = await this.client.call<TurnResult>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1000 }); }
       catch (error) {
         if (!String(error).includes('Message unavailable')) throw error;
-        result = { status: 'unknown' };
+        result = { status: 'unknown' }; unavailable = true;
       }
       if (result.status === 'unknown') {
         await this.client.call('get_session_status', { sessionId: remote });
@@ -92,6 +101,7 @@ export class Pipeline {
         const correlated = latest.latestResult?.source === 'live_turn' && (latest.latestResult.requestId === message || latest.latestResult.deliveredMessageIds?.includes(message));
         if (correlated) result = { status: 'done', latestResult: latest.latestResult };
         else if (delivery?.state === 'rejected') result = { status: 'rejected' };
+        else if (unavailable) { message = await sendStep(this.kernel, this.client, guard, local, remote, messageStep, messagePrompt, 'next_turn', true); continue; }
         else throw new Error('Message delivery remains unknown');
       }
       if (result.status === 'pending') {
@@ -102,8 +112,8 @@ export class Pipeline {
         const elapsed = this.clock.now() - since;
         if (this.clock.now() - hardSince >= this.config.limits.turnHardMin * 60_000) {
           await this.client.call('cancel_turn', { sessionId: remote });
-          if (!this.kernel.infraRetry(guard, Math.min(1, this.config.limits.maxInfraRetries))) { this.kernel.park(guard, 'hard_timeout'); throw new Error('hard_timeout'); }
-          message = await sendStep(this.kernel, this.client, guard, local, remote, `${step}-continue`, 'Continue the previous task and finish.', 'next_turn');
+          if (!this.kernel.hardTimeout(guard, originalStep)) { this.kernel.park(guard, 'hard_timeout'); throw new Error('hard_timeout'); }
+          messageStep = `${step}-continue`; messagePrompt = 'Continue the previous task and finish.'; message = await sendStep(this.kernel, this.client, guard, local, remote, messageStep, messagePrompt, 'next_turn');
           since = this.clock.now(); hardSince = since; soft = false;
         } else if (!soft && elapsed >= this.config.limits.turnSoftMin * 60_000) {
           await sendStep(this.kernel, this.client, guard, local, remote, `${step}-nudge-${nudgeCount++}`, await this.prompt('nudge'), 'steer'); soft = true;
@@ -111,11 +121,11 @@ export class Pipeline {
         await this.clock.sleep(100); continue;
       }
       if (result.status !== 'done' || result.latestResult?.terminalReason !== 'completed') {
-        if (this.stopping.signal.aborted) throw new Error('run window ended');
+        if (this.stopping.signal.aborted || this.attemptSignals.get(a.id)?.signal.aborted) throw new Error('run stopped or fenced');
         if (result.status === 'unknown' || result.latestResult?.terminalReason === 'unknown') throw new Error('Message result remains unknown');
         this.kernel.sessionState(guard, local, 'idle');
         const health = this.doctor.observeFailure(config.provider, remote, result.latestResult?.publicAnswer ?? '');
-        if (health === 'down' || health === 'throttled' || health === 'needs_owner') { this.move(a, 'suspended', `provider ${health}`); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
+        if (health === 'down' || health === 'throttled' || health === 'needs_owner') { this.move(a, 'suspended', `provider ${health}; step=${originalStep}`); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
         throw new TurnFailure(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
       }
       this.kernel.sessionState(guard, local, 'idle');
@@ -125,18 +135,30 @@ export class Pipeline {
     }
   }
   async run(id: string): Promise<void> {
+    const controller = new AbortController(); this.attemptSignals.set(id, controller);
+    const onStop = () => controller.abort(); this.stopping.signal.addEventListener('abort', onStop);
+    const timer = setInterval(() => {
+      const a = this.db.prepare('SELECT a.phase, a.lease, t.lease AS task_lease FROM attempt a JOIN task t ON t.id = a.task_id WHERE a.id = ?').get(id) as { phase: string; lease: number; task_lease: number } | undefined;
+      if (!a || a.lease !== a.task_lease || a.phase === 'failed') controller.abort();
+    }, 100);
     try { await this.execute(id); }
-    finally { await this.cleanTerminal(id); }
+    finally { clearInterval(timer); this.stopping.signal.removeEventListener('abort', onStop); this.attemptSignals.delete(id); await this.cleanTerminal(id); }
   }
   async cleanTerminal(id: string): Promise<void> {
     const a = this.attempt(id);
     if (a.phase !== 'done' && a.phase !== 'failed') return;
     const sessions = this.db.prepare("SELECT id, anycode_session_id FROM session WHERE attempt_id = ? AND anycode_session_id IS NOT NULL AND state != 'ended'").all(id) as Array<{ id: string; anycode_session_id: string }>;
+    let safe = true;
     for (const session of sessions) {
-      try { await this.client.call('close_session', { sessionId: session.anycode_session_id }); this.kernel.sessionState(this.guard(a), session.id, 'ended'); }
-      catch (error) { this.kernel.journal('session_close_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
+      try {
+        if (['park', 'cancel', 'requeue'].includes(a.end_reason ?? '')) await this.client.call('cancel_turn', { sessionId: session.anycode_session_id }).catch(() => {});
+        await this.client.call('close_session', { sessionId: session.anycode_session_id }); this.kernel.endTerminalSession(this.guard(a), session.id);
+      } catch (error) {
+        if (/not_found|Session unavailable|Session closed/.test(String(error))) this.kernel.endTerminalSession(this.guard(a), session.id);
+        else { safe = false; this.kernel.journal('session_close_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
+      }
     }
-    this.kernel.releaseTerminal(this.guard(a));
+    if (safe) this.kernel.releaseTerminal(this.guard(a));
   }
   private async execute(id: string): Promise<void> {
     for (;;) {
@@ -163,7 +185,8 @@ export class Pipeline {
       }
       if (a.phase === 'executing') {
         const last = this.db.prepare("SELECT data_json FROM event WHERE task_id = ? AND type = 'rework' ORDER BY id DESC LIMIT 1").get(a.task_id) as { data_json: string } | undefined;
-        const failed = this.db.prepare("SELECT c.log_path FROM check_run c JOIN attempt a ON a.id = c.attempt_id WHERE a.task_id = ? AND c.state = 'failed' ORDER BY c.rowid DESC LIMIT 1").get(a.task_id) as { log_path: string | null } | undefined;
+        const rework = last ? JSON.parse(last.data_json) as { phase?: string } : undefined;
+        const failed = rework?.phase === 'checking' ? this.db.prepare("SELECT log_path FROM check_run WHERE attempt_id = ? AND sha = ? AND state = 'failed' ORDER BY rowid DESC LIMIT 1").get(a.id, a.head_sha) as { log_path: string | null } | undefined : undefined;
         const checkOutput = failed?.log_path ? await readFile(failed.log_path, 'utf8').then(text => text.slice(0, 16000)).catch(() => '') : '';
         const taskPrompt = a.rework_used ? await this.prompt('rework', { findings: last?.data_json ?? '', checkOutput }) : await this.prompt('executor', { protectedPaths: JSON.stringify(profile.protectedPaths), title: a.title, body: a.body_md });
         await this.turn(a, 'executor', `execute-${a.rework_used}`, taskPrompt);
@@ -188,11 +211,11 @@ export class Pipeline {
           const previous = this.db.prepare("SELECT id FROM check_run WHERE attempt_id = ? AND sha = ? AND name = ? AND cmd = ? AND state = 'passed' ORDER BY rowid DESC LIMIT 1").get(a.id, a.head_sha, check.name, check.cmd);
           if (previous) continue;
           let result;
-          try { result = await runCheck(a.path, a.head_sha, check, dir, this.clock, this.stopping.signal); }
+          try { result = await runCheck(a.path, a.head_sha, check, dir, this.clock, this.attemptSignals.get(id)?.signal ?? this.stopping.signal, profile.env); }
           catch (error) { this.kernel.park(g, `check_invalid: ${String(error)}`); return; }
-          if (this.stopping.signal.aborted) return;
+          if (this.stopping.signal.aborted || this.attemptSignals.get(id)?.signal.aborted) return;
           this.kernel.recordCheck(g, { ...result, sha: a.head_sha });
-          if (result.exitCode !== 0 || result.timedOut) { const log = await readFile(result.logPath, 'utf8'); failure = `${check.name}: ${log.split('\n').find(Boolean) ?? 'failed'}`; break; }
+          if (result.exitCode !== 0 || result.timedOut) { const log = await readFile(result.logPath, 'utf8'); failure = failureSignature(check.name, result.exitCode, log); break; }
         }
         if (failure) { if (!this.kernel.rework(g, failure, this.config.limits.maxRework)) { this.kernel.park(g, failure); return; } continue; }
         this.move(a, 'reviewing', 'checks passed'); continue;

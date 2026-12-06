@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
@@ -106,6 +106,9 @@ it('suspends work during provider outage and resumes without an infra retry', as
     expect(db.prepare('SELECT state, infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready', infra_retries_used: 0 });
     const incident = db.prepare('SELECT affected_attempts, revived FROM incident').get() as { affected_attempts: string; revived: string };
     expect(JSON.parse(incident.affected_attempts)).toContain(guard.attemptId); expect(JSON.parse(incident.revived)).toContain(guard.attemptId);
+    const steps = db.prepare("SELECT step FROM message_intent WHERE attempt_id = ? AND mode = 'next_turn' ORDER BY rowid").all(guard.attemptId) as Array<{ step: string }>;
+    expect(steps.map(s => s.step).filter(s => s.startsWith('execute-'))).toEqual(['execute-0', 'execute-0-revive-1']);
+    expect(steps.map(s => s.step).filter(s => s.startsWith('review-'))).toHaveLength(1);
   } finally { await client.close(); await fake.close(); probeServer.closeAllConnections(); await new Promise<void>(ok => probeServer.close(() => ok())); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -123,7 +126,7 @@ it('steers a hanging turn, cancels and parks on a second hard timeout', async ()
     await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
     const guard = kernel.startAttempt('a')!;
     await expect(new Pipeline(db, kernel, client, slots, config, clock).run(guard.attemptId)).rejects.toThrow('hard_timeout');
-    expect(db.prepare('SELECT state, infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'parked', infra_retries_used: 1 });
+    expect(db.prepare('SELECT state, infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'parked', infra_retries_used: 0 });
     expect((db.prepare("SELECT COUNT(*) AS n FROM message_intent WHERE mode = 'steer'").get() as { n: number }).n).toBeGreaterThanOrEqual(1);
   } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
@@ -218,4 +221,53 @@ it('resumes interrupted checks without rerunning a completed check on the same S
     expect(db.prepare('SELECT state FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready' });
     expect(db.prepare("SELECT count(*) AS n FROM check_run WHERE name = 'check'").get()).toMatchObject({ n: 1 });
   } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('kills an owner-cancelled check before allowing another task to use the slot', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-owner-check-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const marker = join(root, 'started');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [{ name: 'slow', cmd: 'touch "$MARKER"; sleep 30' }], env: { MARKER: marker } } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async session => { await writeFile(join(session.workspace, 'result'), 'done'); git(session.workspace, 'add', 'result'); git(session.workspace, 'commit', '-m', 'Implement'); return 'done'; }, [path!]);
+  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start(); kernel.registerSlot('slot-1', path!);
+    for (const id of ['a', 'b']) kernel.importTask({ id, title: id, body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    const a = kernel.startAttempt('a')!; const running = new Pipeline(db, kernel, client, slots, config, systemClock).run(a.attemptId).catch(() => {});
+    for (let i = 0; i < 100; i++) { try { await readFile(marker); break; } catch { await systemClock.sleep(25); } }
+    await readFile(marker); kernel.ownerAction('a', 'cancel'); expect(kernel.startAttempt('b')).toBeUndefined();
+    await running; expect(kernel.startAttempt('b')).toBeDefined();
+    expect(db.prepare('SELECT state FROM session WHERE attempt_id = ?').get(a.attemptId)).toMatchObject({ state: 'ended' });
+  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+}, 15_000);
+
+it('omits old check output when rework follows a later review', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-rework-context-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid'); await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [{ name: 'check', cmd: 'test -f pass || { echo Error: old-check-failure; exit 1; }' }] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const prompts: string[] = []; let reviews = 0;
+  const fake = new FakeSessions(config.anycode.discoveryFile, async (session, prompt) => {
+    if (prompt.startsWith('Review commit')) return ++reviews === 1 ? '```json\n{"verdict":"CHANGES","findings":[{"severity":"major","file":"result","line":1,"text":"review-finding"}]}\n```' : '```json\n{"verdict":"APPROVE","findings":[]}\n```';
+    prompts.push(prompt); await writeFile(join(session.workspace, 'result'), String(prompts.length)); if (prompts.length > 1) await writeFile(join(session.workspace, 'pass'), 'yes'); git(session.workspace, 'add', '.'); git(session.workspace, 'commit', '-m', 'Update'); return 'done';
+  }, [path!]);
+  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try { await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' }); await new Pipeline(db, kernel, client, slots, config, systemClock).run(kernel.startAttempt('a')!.attemptId); expect(prompts[1]).toContain('old-check-failure'); expect(prompts[2]).toContain('review-finding'); expect(prompts[2]).not.toContain('old-check-failure'); expect(db.prepare('SELECT state FROM task').get()).toMatchObject({ state: 'ready' }); }
+  finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('parks a human-only approval without spending infrastructure retries', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-human-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid'); await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async session => { fake.approvals.push({ sessionId: session.sessionId, approvalId: 'human', tool: 'AskUserQuestion', description: 'question', answerable: false }); return undefined; }, [path!]);
+  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try { await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' }); const a = kernel.startAttempt('a')!; await expect(new Pipeline(db, kernel, client, slots, config, systemClock).run(a.attemptId)).rejects.toThrow('human intervention'); expect(db.prepare('SELECT state, infra_retries_used FROM task').get()).toMatchObject({ state: 'parked', infra_retries_used: 0 }); expect(db.prepare('SELECT end_reason FROM attempt').get()).toMatchObject({ end_reason: 'needs_human' }); }
+  finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });

@@ -70,7 +70,6 @@ export class Kernel {
       if (action === 'requeue' && !['parked', 'blocked', 'cancelled'].includes(task.state)) throw new Error('Task is not requeueable');
       const now = this.clock.now();
       this.db.prepare("UPDATE attempt SET phase = 'failed', ended_at = ?, end_reason = ? WHERE task_id = ? AND ended_at IS NULL").run(now, action, taskId);
-      this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id IN (SELECT id FROM attempt WHERE task_id = ?)').run(taskId);
       this.db.prepare('UPDATE task SET state = ?, lease = lease + 1, rework_used = CASE WHEN ? = ? THEN 0 ELSE rework_used END, infra_retries_used = CASE WHEN ? = ? THEN 0 ELSE infra_retries_used END, updated_at = ? WHERE id = ?')
         .run(action === 'requeue' ? 'queued' : action === 'cancel' ? 'cancelled' : 'parked', action, 'requeue', action, 'requeue', now, taskId);
       this.db.prepare("INSERT INTO event (ts, task_id, source, type, data_json) VALUES (?, ?, 'owner', ?, '{}')").run(now, taskId, action);
@@ -196,8 +195,18 @@ export class Kernel {
     const row = this.db.prepare('SELECT a.lease AS attempt_lease, a.phase, t.lease AS task_lease FROM attempt a JOIN task t ON t.id = a.task_id WHERE a.id = ?').get(guard.attemptId) as { attempt_lease: number; task_lease: number; phase: string } | undefined;
     return !!row && row.attempt_lease === guard.lease && row.task_lease === guard.lease && row.phase === guard.expectedPhase;
   }
+  private terminalTransaction<T>(guard: Guard, change: () => T): T {
+    return transaction(this.db, () => {
+      const a = this.db.prepare('SELECT phase, lease FROM attempt WHERE id = ?').get(guard.attemptId) as { phase: string; lease: number } | undefined;
+      if (!a || a.lease !== guard.lease || a.phase !== guard.expectedPhase || !['done', 'failed'].includes(a.phase)) throw new Error('Stale terminal cleanup');
+      return change();
+    });
+  }
+  endTerminalSession(guard: Guard, id: string): void {
+    this.terminalTransaction(guard, () => { this.db.prepare("UPDATE session SET state = 'ended', ended_at = ? WHERE id = ? AND attempt_id = ?").run(this.clock.now(), id, guard.attemptId); });
+  }
   releaseTerminal(guard: Guard): void {
-    this.guardedTransaction(guard, () => { this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId); }, ['done', 'failed']);
+    this.terminalTransaction(guard, () => { this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId); });
   }
   private guardedTransaction<T>(guard: Guard, change: () => T, phases?: Phase[]): T {
     const result = transaction(this.db, () => {
