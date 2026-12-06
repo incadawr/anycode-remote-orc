@@ -18,7 +18,7 @@ export async function protectedChanges(cwd: string, base: string, head: string, 
   const result = await git(cwd, 'diff', '--name-only', '-z', base, head, '--', ...paths.map(p => `:(literal)${p}`));
   return result ? result.split('\0') : [];
 }
-export async function runCheck(cwd: string, sha: string, check: Check, logDir: string, clock: Clock, signal?: AbortSignal): Promise<CheckResult> {
+export async function runCheck(cwd: string, sha: string, check: Check, logDir: string, clock: Clock, signal?: AbortSignal, configuredEnv: Record<string, string> = {}): Promise<CheckResult> {
   if (!/^[\w.-]+$/.test(check.name)) throw new Error('Invalid check name');
   await assertCleanHead(cwd, sha);
   await mkdir(logDir, { recursive: true });
@@ -29,7 +29,9 @@ export async function runCheck(cwd: string, sha: string, check: Check, logDir: s
     // The watcher sees EOF if the orchestrator dies and stops the entire check process group.
     // The command is passed as an argument, not interpolated into the wrapper.
     const wrapper = '(IFS= read -r _ <&3 || kill -TERM -$$ 2>/dev/null) & watcher=$!; (exec sh -c "$1") 3<&- & worker=$!; wait "$worker"; result=$?; kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; exit "$result"';
-    const child = spawn('sh', ['-c', wrapper, 'orc-check', check.cmd], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+    const env: NodeJS.ProcessEnv = { ...configuredEnv };
+    for (const key of ['PATH', 'HOME', 'LANG']) if (process.env[key] !== undefined && env[key] === undefined) env[key] = process.env[key];
+    const child = spawn('sh', ['-c', wrapper, 'orc-check', check.cmd], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
     let timedOut = false;
     const stop = () => { timedOut = true; try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); } };
     signal?.addEventListener('abort', stop, { once: true }); if (signal?.aborted) stop();

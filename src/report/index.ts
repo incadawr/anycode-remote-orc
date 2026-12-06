@@ -1,9 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { scrubApprovalEvent } from '../approver/index.js';
 
-export async function writeReport(db: DatabaseSync, dataDir: string): Promise<string> {
-  const path = join(dataDir, 'report.md'); await writeFile(path, report(db)); return path;
+export async function writeReport(db: DatabaseSync, dataDir: string, runId?: string): Promise<string> {
+  const path = join(dataDir, 'report.md'); await writeFile(path, report(db, runId)); return path;
 }
 
 export function report(db: DatabaseSync, runId?: string): string {
@@ -28,6 +29,6 @@ export function report(db: DatabaseSync, runId?: string): string {
   const incidents = db.prepare('SELECT * FROM incident ORDER BY started_at').all() as Array<Record<string, unknown>>;
   lines.push('## Incidents', '', ...(incidents.length ? incidents.map(i => `- ${i.provider}: ${i.started_at}–${i.ended_at ?? 'ongoing'}; affected: ${i.affected_attempts}; revived: ${i.revived}`) : ['None.']), '');
   const denied = (runId ? db.prepare("SELECT e.data_json FROM event e JOIN session s ON s.anycode_session_id = json_extract(e.data_json, '$.sessionId') JOIN attempt a ON a.id = s.attempt_id WHERE e.type = 'approval' AND json_extract(e.data_json, '$.decision') = 'deny' AND a.run_id = ? ORDER BY e.id").all(runId) : db.prepare("SELECT data_json FROM event WHERE type = 'approval' AND json_extract(data_json, '$.decision') = 'deny' ORDER BY id").all()) as Array<{ data_json: string }>;
-  lines.push('## Denied approvals', '', ...(denied.length ? denied.map(d => `- ${d.data_json}`) : ['None.']), '');
+  lines.push('## Denied approvals', '', ...(denied.length ? denied.map(d => `- ${scrubApprovalEvent(d.data_json)}`) : ['None.']), '');
   return lines.join('\n');
 }

@@ -1,16 +1,22 @@
 import { createServer, type Server } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
+import { scrubApprovalEvent } from '../approver/index.js';
 import { report } from '../report/index.js';
+
+function events(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> { return rows.map(row => row.type === 'approval' && typeof row.data_json === 'string' ? { ...row, data_json: scrubApprovalEvent(row.data_json) } : row); }
 
 export function dashboard(db: DatabaseSync, port: number): Server {
   const server = createServer(async (req, res) => {
+    const address = server.address();
+    const actualPort = typeof address === 'object' && address ? address.port : port;
+    if (![ `127.0.0.1:${actualPort}`, `localhost:${actualPort}` ].includes(req.headers.host ?? '')) { res.writeHead(403).end(); return; }
     if (req.method !== 'GET') { res.writeHead(405, { Allow: 'GET' }).end(); return; }
     const url = new URL(req.url ?? '/', 'http://localhost');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (url.pathname === '/api/status') {
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ tasks: db.prepare('SELECT * FROM task ORDER BY priority DESC').all(), attempts: db.prepare('SELECT * FROM attempt ORDER BY started_at DESC').all(), slots: db.prepare('SELECT * FROM slot').all(), providers: db.prepare('SELECT * FROM provider').all(), events: db.prepare('SELECT * FROM event ORDER BY id DESC LIMIT 100').all() })); return;
+      res.end(JSON.stringify({ tasks: db.prepare('SELECT * FROM task ORDER BY priority DESC').all(), attempts: db.prepare('SELECT * FROM attempt ORDER BY started_at DESC').all(), slots: db.prepare('SELECT * FROM slot').all(), providers: db.prepare('SELECT * FROM provider').all(), events: events(db.prepare('SELECT * FROM event ORDER BY id DESC LIMIT 100').all()) })); return;
     }
     if (url.pathname === '/report') { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.end(report(db)); return; }
     if (url.pathname === '/log') {
@@ -23,7 +29,7 @@ export function dashboard(db: DatabaseSync, port: number): Server {
       const id = url.searchParams.get('id'); const task = id && db.prepare('SELECT * FROM task WHERE id = ?').get(id);
       if (!task || !id) { res.writeHead(404).end(); return; }
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ task, attempts: db.prepare('SELECT * FROM attempt WHERE task_id = ? ORDER BY n').all(id), checks: db.prepare('SELECT c.* FROM check_run c JOIN attempt a ON a.id = c.attempt_id WHERE a.task_id = ? ORDER BY c.rowid').all(id), reviews: db.prepare('SELECT r.* FROM review r JOIN attempt a ON a.id = r.attempt_id WHERE a.task_id = ? ORDER BY r.rowid').all(id), events: db.prepare('SELECT * FROM event WHERE task_id = ? ORDER BY id').all(id) })); return;
+      res.end(JSON.stringify({ task, attempts: db.prepare('SELECT * FROM attempt WHERE task_id = ? ORDER BY n').all(id), checks: db.prepare('SELECT c.* FROM check_run c JOIN attempt a ON a.id = c.attempt_id WHERE a.task_id = ? ORDER BY c.rowid').all(id), reviews: db.prepare('SELECT r.* FROM review r JOIN attempt a ON a.id = r.attempt_id WHERE a.task_id = ? ORDER BY r.rowid').all(id), events: events(db.prepare('SELECT * FROM event WHERE task_id = ? ORDER BY id').all(id)) })); return;
     }
     if (url.pathname === '/task') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'");
