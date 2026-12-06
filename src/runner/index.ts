@@ -16,6 +16,8 @@ export async function runQueue(db: DatabaseSync, kernel: Kernel, client: Session
   const paths = await slots.init(); paths.forEach((p, i) => kernel.registerSlot(`slot-${i + 1}`, p));
   try { await closeOrphans(kernel, client); } catch (error) { kernel.journal('server_unreachable', { error: String(error) }); }
   const doctor = new Doctor(db, clock, config); const pipeline = new Pipeline(db, kernel, client, slots, config, clock, doctor); const active = new Map<string, Promise<void>>();
+  const terminal = db.prepare("SELECT a.id FROM attempt a JOIN slot s ON s.attempt_id = a.id WHERE a.phase IN ('done','failed')").all() as Array<{ id: string }>;
+  for (const attempt of terminal) await pipeline.cleanTerminal(attempt.id);
   const nextEligible = new Map<string, number>(); let nextProbe = 0;
   const start = (id: string) => {
     if (!active.has(id) && (nextEligible.get(id) ?? 0) <= clock.now()) {
@@ -23,7 +25,7 @@ export async function runQueue(db: DatabaseSync, kernel: Kernel, client: Session
         kernel.journal('pipeline_error', { attemptId: id, error: String(e) });
         if (e instanceof TurnFailure) {
           const attempt = db.prepare('SELECT phase, lease FROM attempt WHERE id = ? AND ended_at IS NULL').get(id) as { phase: Phase; lease: number } | undefined;
-          if (attempt) try { kernel.failInfra({ attemptId: id, lease: attempt.lease, expectedPhase: attempt.phase }, 'turn_failed', config.limits.maxInfraRetries); } catch { /* A concurrent owner action fenced this result. */ }
+          if (attempt) try { kernel.failInfra({ attemptId: id, lease: attempt.lease, expectedPhase: attempt.phase }, 'turn_failed', config.limits.maxInfraRetries); await pipeline.cleanTerminal(id); } catch { /* A concurrent owner action fenced this result. */ }
           return;
         }
         if (!/Session unavailable|Session closed|not_found/.test(String(e))) return;
@@ -36,7 +38,7 @@ export async function runQueue(db: DatabaseSync, kernel: Kernel, client: Session
           const stored = db.prepare('SELECT anycode_session_id FROM session WHERE attempt_id = ? AND role = ?').get(id, role) as { anycode_session_id: string | null } | undefined;
           if (!stored?.anycode_session_id) return;
           const list = await client.call<{ sessions: Array<{ sessionId: string }> }>('list_sessions');
-          if (!list.sessions.some(s => s.sessionId === stored.anycode_session_id)) kernel.failInfra({ attemptId: id, lease: attempt.lease, expectedPhase: attempt.phase }, 'session_lost', config.limits.maxInfraRetries);
+          if (!list.sessions.some(s => s.sessionId === stored.anycode_session_id)) { kernel.failInfra({ attemptId: id, lease: attempt.lease, expectedPhase: attempt.phase }, 'session_lost', config.limits.maxInfraRetries); await pipeline.cleanTerminal(id); }
         } catch { /* Leave state unknown until the server can be reconciled. */ }
       }).finally(() => { active.delete(id); nextEligible.set(id, clock.now() + 1000); }); active.set(id, promise);
     }

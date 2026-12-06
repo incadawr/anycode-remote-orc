@@ -67,6 +67,7 @@ export class Pipeline {
     let message = await sendStep(this.kernel, this.client, guard, local, remote, step, prompt, 'next_turn');
     const continued = this.db.prepare('SELECT key FROM message_intent WHERE attempt_id = ? AND step = ?').get(a.id, `${step}-continue`);
     if (continued) message = await sendStep(this.kernel, this.client, guard, local, remote, `${step}-continue`, 'Continue the previous task and finish.', 'next_turn');
+    this.kernel.sessionState(guard, local, 'running');
     const messageTime = this.db.prepare('SELECT created_at FROM message_intent WHERE message_id = ?').get(message) as { created_at: number } | undefined;
     let since = messageTime?.created_at ?? this.clock.now(); let hardSince = since;
     let nudgeCount = (this.db.prepare('SELECT COUNT(*) AS n FROM message_intent WHERE attempt_id = ? AND step LIKE ?').get(a.id, `${step}-nudge-%`) as { n: number }).n;
@@ -112,16 +113,32 @@ export class Pipeline {
       if (result.status !== 'done' || result.latestResult?.terminalReason !== 'completed') {
         if (this.stopping.signal.aborted) throw new Error('run window ended');
         if (result.status === 'unknown' || result.latestResult?.terminalReason === 'unknown') throw new Error('Message result remains unknown');
+        this.kernel.sessionState(guard, local, 'idle');
         const health = this.doctor.observeFailure(config.provider, remote, result.latestResult?.publicAnswer ?? '');
         if (health === 'down' || health === 'throttled' || health === 'needs_owner') { this.move(a, 'suspended', `provider ${health}`); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
         throw new TurnFailure(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
       }
+      this.kernel.sessionState(guard, local, 'idle');
       const usage = result.latestResult?.usage;
       if (usage && (typeof usage.totalTokens === 'number' || typeof usage.usd === 'number')) this.kernel.recordUsage(guard, message, usage.totalTokens ?? 0, usage.usd ?? 0);
       return result.latestResult.publicAnswer ?? '';
     }
   }
   async run(id: string): Promise<void> {
+    try { await this.execute(id); }
+    finally { await this.cleanTerminal(id); }
+  }
+  async cleanTerminal(id: string): Promise<void> {
+    const a = this.attempt(id);
+    if (a.phase !== 'done' && a.phase !== 'failed') return;
+    const sessions = this.db.prepare("SELECT id, anycode_session_id FROM session WHERE attempt_id = ? AND anycode_session_id IS NOT NULL AND state != 'ended'").all(id) as Array<{ id: string; anycode_session_id: string }>;
+    for (const session of sessions) {
+      try { await this.client.call('close_session', { sessionId: session.anycode_session_id }); this.kernel.sessionState(this.guard(a), session.id, 'ended'); }
+      catch (error) { this.kernel.journal('session_close_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
+    }
+    this.kernel.releaseTerminal(this.guard(a));
+  }
+  private async execute(id: string): Promise<void> {
     for (;;) {
       if (this.stopping.signal.aborted) return;
       const a = this.attempt(id); const g = this.guard(a);
@@ -192,8 +209,6 @@ export class Pipeline {
         this.kernel.recordReview(g, { sha: a.head_sha, ...review, rawPath });
         if (review.verdict === 'APPROVE') {
           if (!this.kernel.finish(g)) throw new Error('Acceptance evidence incomplete');
-          const sessions = this.db.prepare('SELECT anycode_session_id FROM session WHERE attempt_id = ? AND anycode_session_id IS NOT NULL').all(a.id) as Array<{ anycode_session_id: string }>;
-          for (const session of sessions) try { await this.client.call('close_session', { sessionId: session.anycode_session_id }); } catch (error) { this.kernel.journal('session_close_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
           return;
         }
         if (!this.kernel.rework(g, JSON.stringify(review.findings), this.config.limits.maxRework)) { this.kernel.park(g, 'review_changes'); return; }

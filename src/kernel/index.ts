@@ -144,7 +144,6 @@ export class Kernel {
       const now = this.clock.now();
       this.db.prepare("UPDATE attempt SET phase = 'done', phase_since = ?, ended_at = ?, end_reason = 'approved' WHERE id = ?").run(now, now, guard.attemptId);
       this.db.prepare("UPDATE task SET state = 'ready', updated_at = ? WHERE id = ?").run(now, a.task_id);
-      this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId);
       this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'accepted', ?)").run(now, a.task_id, guard.attemptId, JSON.stringify({ sha: a.head_sha }));
       return true;
     }, ['reviewing']);
@@ -156,7 +155,6 @@ export class Kernel {
       const now = this.clock.now();
       this.db.prepare("UPDATE attempt SET phase = 'failed', phase_since = ?, ended_at = ?, end_reason = ? WHERE id = ?").run(now, now, reason, guard.attemptId);
       this.db.prepare("UPDATE task SET state = 'parked', updated_at = ? WHERE id = ?").run(now, a.task_id);
-      this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId);
       this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'parked', ?)").run(now, a.task_id, guard.attemptId, JSON.stringify({ reason }));
     });
   }
@@ -193,7 +191,6 @@ export class Kernel {
       const retry = t.infra_retries_used < maximum; const now = this.clock.now();
       this.db.prepare("UPDATE attempt SET phase = 'failed', phase_since = ?, ended_at = ?, end_reason = ? WHERE id = ?").run(now, now, `infra:${reason}`, guard.attemptId);
       this.db.prepare('UPDATE task SET state = ?, infra_retries_used = infra_retries_used + ?, updated_at = ? WHERE id = ?').run(retry ? 'queued' : 'parked', retry ? 1 : 0, now, a.task_id);
-      this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId);
       this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'infra_failure', ?)").run(now, a.task_id, guard.attemptId, JSON.stringify({ reason, retry }));
     });
   }
@@ -201,6 +198,9 @@ export class Kernel {
   private guarded(guard: Guard): boolean {
     const row = this.db.prepare('SELECT a.lease AS attempt_lease, a.phase, t.lease AS task_lease FROM attempt a JOIN task t ON t.id = a.task_id WHERE a.id = ?').get(guard.attemptId) as { attempt_lease: number; task_lease: number; phase: string } | undefined;
     return !!row && row.attempt_lease === guard.lease && row.task_lease === guard.lease && row.phase === guard.expectedPhase;
+  }
+  releaseTerminal(guard: Guard): void {
+    this.guardedTransaction(guard, () => { this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId); }, ['done', 'failed']);
   }
   private guardedTransaction<T>(guard: Guard, change: () => T, phases?: Phase[]): T {
     const result = transaction(this.db, () => {
@@ -238,6 +238,13 @@ export class Kernel {
       const result = this.db.prepare("UPDATE session SET anycode_session_id = ?, state = 'idle' WHERE id = ? AND attempt_id = ? AND (anycode_session_id IS NULL OR anycode_session_id = ?)")
         .run(sessionId, id, guard.attemptId, sessionId);
       if (result.changes !== 1) throw new Error('Session intent mismatch');
+    });
+  }
+  sessionState(guard: Guard, id: string, state: 'running' | 'idle' | 'ended'): void {
+    this.guardedTransaction(guard, () => {
+      const result = this.db.prepare('UPDATE session SET state = ?, ended_at = ? WHERE id = ? AND attempt_id = ? AND anycode_session_id IS NOT NULL')
+        .run(state, state === 'ended' ? this.clock.now() : null, id, guard.attemptId);
+      if (result.changes !== 1) throw new Error('Session state mismatch');
     });
   }
 

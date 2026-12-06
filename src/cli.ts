@@ -5,7 +5,7 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { loadConfig } from './config.js';
 import { openDb } from './kernel/db.js';
-import { Kernel } from './kernel/index.js';
+import { Kernel, type Phase } from './kernel/index.js';
 import { systemClock } from './util/clock.js';
 import { Slots } from './slots/index.js';
 import { SessionsClient } from './anycode/client.js';
@@ -38,8 +38,12 @@ async function main() {
     else if (command === 'report') { if (arg && (arg !== '--run' || !options[0])) throw new Error('Usage: orc report [--run id]'); console.log(report(db, arg === '--run' ? options[0] : undefined)); }
     else if (command === 'requeue' || command === 'park' || command === 'cancel') {
       if (!arg) throw new Error(`${command} requires a task id`);
-      const sessions = db.prepare('SELECT s.anycode_session_id FROM session s JOIN attempt a ON a.id = s.attempt_id WHERE a.task_id = ? AND a.ended_at IS NULL AND s.anycode_session_id IS NOT NULL').all(arg) as Array<{ anycode_session_id: string }>;
-      if (command !== 'requeue') for (const session of sessions) await client.call('cancel_turn', { sessionId: session.anycode_session_id });
+      const sessions = db.prepare('SELECT s.id, s.anycode_session_id, a.id AS attempt_id, a.lease, a.phase FROM session s JOIN attempt a ON a.id = s.attempt_id WHERE a.task_id = ? AND a.ended_at IS NULL AND s.anycode_session_id IS NOT NULL').all(arg) as Array<{ id: string; anycode_session_id: string; attempt_id: string; lease: number; phase: Phase }>;
+      if (command !== 'requeue') for (const session of sessions) {
+        await client.call('cancel_turn', { sessionId: session.anycode_session_id });
+        try { await client.call('close_session', { sessionId: session.anycode_session_id }); kernel.sessionState({ attemptId: session.attempt_id, lease: session.lease, expectedPhase: session.phase }, session.id, 'ended'); }
+        catch (error) { kernel.journal('session_close_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
+      }
       kernel.ownerAction(arg, command); console.log(`${arg}: ${command}`);
     } else if (command === 'doctor') {
       const issues = await inspectSetup(config, slots, client); const health = await new Doctor(db, systemClock, config).probeAll();

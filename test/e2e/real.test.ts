@@ -40,6 +40,7 @@ it.skipIf(!serverFile)('runs an executor and reviewer on a real AnyCode server',
     kernel.registerSlot('slot-1', slot!); kernel.importTask({ id: 'a', title: 'A', body: 'Create result', priority: 1, deps: [], checksProfile: 'default' });
     const guard = kernel.startAttempt('a')!; await new Pipeline(db, kernel, client, slots, config, systemClock).run(guard.attemptId);
     expect(db.prepare('SELECT state FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready' });
+    expect(db.prepare("SELECT count(*) AS n FROM session WHERE state != 'ended'").get()).toMatchObject({ n: 0 });
   } finally {
     await client.close().catch(() => {}); db.close(); child.kill('SIGTERM'); await new Promise<void>(ok => { if (child.exitCode !== null) ok(); else child.once('exit', () => ok()); });
     model.closeAllConnections(); await new Promise<void>(ok => model.close(() => ok())); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

@@ -43,6 +43,7 @@ describe('kernel transition fencing', () => {
     const start = kernel.startAttempt('a')!; kernel.transition(start, 'preparing', 'allocated');
     const preparing = { ...start, expectedPhase: 'preparing' as const }; kernel.setPrepared(preparing, 'a'.repeat(40), 'orc/a-a1'); kernel.transition(preparing, 'executing', 'prepared');
     const executing = { ...start, expectedPhase: 'executing' as const }; kernel.setHead(executing, 'b'.repeat(40)); kernel.failInfra(executing, 'session_lost', 1);
+    kernel.releaseTerminal({ ...start, expectedPhase: 'failed' });
     const retry = kernel.startAttempt('a')!;
     expect(db.prepare('SELECT base_sha, start_sha FROM attempt WHERE id = ?').get(retry.attemptId)).toMatchObject({ base_sha: 'a'.repeat(40), start_sha: 'b'.repeat(40) });
     expect(db.prepare('SELECT infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ infra_retries_used: 1 }); db.close();
