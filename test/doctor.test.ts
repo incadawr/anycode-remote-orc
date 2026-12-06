@@ -17,3 +17,15 @@ it('records an outage and requires healthy probes before recovery', async () => 
     expect(db.prepare('SELECT ended_at FROM incident').get()).toHaveProperty('ended_at', expect.any(Number));
   } finally { db.close(); server.closeAllConnections(); await new Promise<void>(ok => server.close(() => ok())); }
 });
+
+it('expires old cross-session failures and backs off unprobed providers', async () => {
+  let now = 0; const clock = { now: () => now, sleep: async () => {} };
+  const config = configSchema.parse({ repo: { path: '/repo' }, slots: { dir: '/slots', count: 1 }, anycode: { discoveryFile: '/discovery' }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, limits: { probeIntervalSec: 1, healthyProbes: 1 }, checks: { default: { commands: [] } } });
+  const db = openDb(':memory:'); const doctor = new Doctor(db, clock, config);
+  try {
+    doctor.observeFailure('p', 'one', 'network timeout'); now += 301_000;
+    expect(doctor.observeFailure('p', 'two', 'network timeout')).toBe('unknown');
+    expect(doctor.observeFailure('p', 'three', 'network timeout')).toBe('down');
+    now += 1000; expect((await doctor.probeAll()).p).toBe('up');
+  } finally { db.close(); }
+});

@@ -12,20 +12,26 @@ import type { Slots } from '../slots/index.js';
 export type Health = 'up' | 'down' | 'throttled' | 'needs_owner' | 'unknown';
 export class Doctor {
   private readonly successes = new Map<string, number>();
-  private readonly failures = new Map<string, Set<string>>();
+  private readonly failures = new Map<string, Map<string, number>>();
   private readonly db: DatabaseSync; private readonly clock: Clock; private readonly config: Config;
   constructor(db: DatabaseSync, clock: Clock, config: Config) { this.db = db; this.clock = clock; this.config = config; }
   observeFailure(providerId: string, sessionId: string, text: string): Health {
     if (/\b(401|403)\b|unauthori[sz]ed|invalid.api.key/i.test(text)) return this.record(providerId, 'needs_owner');
     if (/\b429\b|rate.limit|too many requests/i.test(text)) return this.record(providerId, 'throttled');
     if (/\b5\d\d\b|network|unreachable|timeout|timed out|connection (?:refused|reset)/i.test(text)) {
-      const failures = this.failures.get(providerId) ?? new Set<string>(); failures.add(sessionId); this.failures.set(providerId, failures);
+      const failures = this.failures.get(providerId) ?? new Map<string, number>();
+      for (const [id, at] of failures) if (this.clock.now() - at > 5 * 60_000) failures.delete(id);
+      failures.set(sessionId, this.clock.now()); this.failures.set(providerId, failures);
       if (failures.size >= 2) return this.record(providerId, 'down');
     }
     return (this.db.prepare('SELECT state FROM provider WHERE id = ?').get(providerId) as { state: Health } | undefined)?.state ?? 'unknown';
   }
   async probe(provider: Config['providers'][number]): Promise<Health> {
-    if (!provider.probe) return 'unknown';
+    if (!provider.probe) {
+      const previous = this.db.prepare('SELECT state, last_err_at FROM provider WHERE id = ?').get(provider.id) as { state: Health; last_err_at: number | null } | undefined;
+      if (previous && previous.state !== 'up' && previous.last_err_at !== null && this.clock.now() - previous.last_err_at >= this.config.limits.probeIntervalSec * 1000) return this.record(provider.id, 'up');
+      return previous?.state ?? 'unknown';
+    }
     let result: Health;
     const request = new AbortController(); const timer = new AbortController();
     void this.clock.sleep(10_000, timer.signal).then(() => { if (!timer.signal.aborted) request.abort(); });
@@ -52,7 +58,7 @@ export class Doctor {
     if (result === 'up') this.db.prepare('UPDATE incident SET ended_at = ? WHERE provider = ? AND ended_at IS NULL').run(now, providerId);
     return result;
   }
-  async probeAll(): Promise<Record<string, Health>> { return Object.fromEntries(await Promise.all(this.config.providers.map(async p => [p.id, await this.probe(p)] as const))); }
+  async probeAll(): Promise<Record<string, Health>> { const providers = [...this.config.providers]; for (const role of Object.values(this.config.roles)) if (!providers.some(p => p.id === role.provider)) providers.push({ id: role.provider }); return Object.fromEntries(await Promise.all(providers.map(async p => [p.id, await this.probe(p)] as const))); }
 }
 
 export async function inspectSetup(config: Config, slots: Slots, client: SessionsClient): Promise<string[]> {
@@ -68,6 +74,7 @@ export async function inspectSetup(config: Config, slots: Slots, client: Session
     const enabled = new Set(result.projects.map(project => project.workspace));
     for (const path of paths) if (!enabled.has(path)) issues.push(`Slot not enabled on server: ${path}`);
   } catch (error) { issues.push(`Sessions API unavailable: ${String(error)}`); }
+  for (const role of Object.values(config.roles)) if (!config.providers.find(p => p.id === role.provider)?.probe) issues.push(`Provider ${role.provider} has no health probe; failures expire after backoff`);
   if (config.run.maxParallel > config.slots.count) issues.push('maxParallel exceeds slot count');
   for (const [name, profile] of Object.entries(config.checks)) {
     if (new Set(profile.commands.map(c => c.name)).size !== profile.commands.length || profile.commands.some(c => !/^[\w.-]+$/.test(c.name))) issues.push(`Invalid or duplicate check names in ${name}`);
