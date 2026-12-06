@@ -20,7 +20,7 @@ export class Slots {
     const repo = await realpath(this.config.repoPath);
     await mkdir(this.config.slotsDir, { recursive: true });
     const parent = await realpath(this.config.slotsDir);
-    if (parent === repo || relative(repo, parent) === '') throw new Error('Slots directory must differ from repository');
+    if (parent === repo || (!relative(repo, parent).startsWith('..') && !isAbsolute(relative(repo, parent))) || (!relative(parent, repo).startsWith('..') && !isAbsolute(relative(parent, repo)))) throw new Error('Slots directory and repository must not contain each other');
     const rows = (await git(repo, 'worktree', 'list', '--porcelain')).split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice(9));
     const result: string[] = [];
     for (const configured of this.paths()) {
@@ -50,6 +50,8 @@ export class Slots {
     const parent = await realpath(this.config.slotsDir);
     if (!this.paths().some(p => join(parent, basename(p)) === path)) throw new Error('Not a configured slot');
     const repo = await realpath(this.config.repoPath);
+    const rows = (await git(repo, 'worktree', 'list', '--porcelain')).split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice(9));
+    if (!rows.includes(path) || path === rows[0] || await realpath(await git(path, 'rev-parse', '--show-toplevel')) !== path) throw new Error('Slot must be a registered non-main worktree');
     const common = await realpath(resolve(path, await git(path, 'rev-parse', '--git-common-dir')));
     const expected = await realpath(resolve(repo, await git(repo, 'rev-parse', '--git-common-dir')));
     if (common !== expected) throw new Error('Slot belongs to another repository');
