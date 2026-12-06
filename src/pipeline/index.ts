@@ -12,7 +12,7 @@ import { Slots } from '../slots/index.js';
 import { approvePending, NeedsHumanError } from '../approver/index.js';
 import { assertCleanHead, protectedChanges, runCheck } from './checks.js';
 import { parseReview } from './review.js';
-import { ensureSession, sendStep } from './session.js';
+import { ensureSession, sendStep, DeliveryFailure } from './session.js';
 import { Doctor } from '../doctor/index.js';
 
 const exec = promisify(execFile);
@@ -48,7 +48,7 @@ export class Pipeline {
     if (!row) throw new Error('Attempt unavailable'); return row;
   }
   private guard(a: Attempt): Guard { return { attemptId: a.id, lease: a.lease, expectedPhase: a.phase }; }
-  private move(a: Attempt, phase: Phase, reason: string): void { if (!this.kernel.transition(this.guard(a), phase, reason)) throw new Error('Rejected transition'); }
+  private move(a: Attempt, phase: Phase, reason: string, step?: string): void { if (!this.kernel.transition(this.guard(a), phase, reason, step)) throw new Error('Rejected transition'); }
   private async prompt(name: 'executor' | 'reviewer' | 'rework' | 'nudge', values: Record<string, string> = {}): Promise<string> {
     const path = this.config.prompts[name] ?? new URL(`../../prompts/${name}.md`, import.meta.url);
     const template = await readFile(path, 'utf8');
@@ -65,10 +65,10 @@ export class Pipeline {
     if (this.stopping.signal.aborted || this.attemptSignals.get(a.id)?.signal.aborted) throw new Error('run stopped or fenced');
     const guard = this.guard(a); const config = this.config.roles[role]; const originalStep = step;
     const health = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(config.provider) as { state: string } | undefined;
-    if (health?.state === 'down') { this.move(a, 'suspended', `provider down; step=${originalStep}`); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
+    if (health?.state === 'down') { this.move(a, 'suspended', 'provider down', originalStep); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
     const remote = await ensureSession(this.kernel, this.client, guard, role, config, a.path);
     const local = this.kernel.sessionIntent(guard, role, config.engine, config.model).id;
-    const revivals = this.db.prepare("SELECT COUNT(*) AS n FROM event WHERE attempt_id = ? AND type = 'transition' AND json_extract(data_json, '$.to') = 'suspended' AND json_extract(data_json, '$.reason') LIKE ?").get(a.id, `%step=${originalStep}`) as { n: number };
+    const revivals = this.db.prepare("SELECT COUNT(*) AS n FROM event WHERE attempt_id = ? AND type = 'transition' AND json_extract(data_json, '$.to') = 'suspended' AND json_extract(data_json, '$.step') = ?").get(a.id, originalStep) as { n: number };
     if (revivals.n && this.db.prepare('SELECT key FROM message_intent WHERE attempt_id = ? AND step = ?').get(a.id, step)) { step = `${step}-revive-${revivals.n}`; prompt = `Continue the previous task.\n\n${prompt}`; }
     let messageStep = step; let messagePrompt = prompt;
     let message = await sendStep(this.kernel, this.client, guard, local, remote, messageStep, messagePrompt, 'next_turn');
@@ -89,20 +89,20 @@ export class Pipeline {
       let result: TurnResult; let unavailable = false;
       try { result = await this.client.call<TurnResult>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1000 }); }
       catch (error) {
-        if (!String(error).includes('Message unavailable')) throw error;
+        if (!/Message unavailable|not_found/i.test(String(error))) throw error;
         result = { status: 'unknown' }; unavailable = true;
       }
       if (result.status === 'unknown') {
         await this.client.call('get_session_status', { sessionId: remote });
         let delivery: { state?: string } | undefined;
         try { delivery = await this.client.call<{ state?: string }>('get_message_status', { messageId: message }); }
-        catch (error) { if (!String(error).includes('Message unavailable')) throw error; }
+        catch (error) { if (!/Message unavailable|not_found/i.test(String(error))) throw error; }
         const latest = await this.client.call<{ latestResult?: TurnResult['latestResult'] }>('get_session_result', { sessionId: remote });
         const correlated = latest.latestResult?.source === 'live_turn' && (latest.latestResult.requestId === message || latest.latestResult.deliveredMessageIds?.includes(message));
         if (correlated) result = { status: 'done', latestResult: latest.latestResult };
         else if (delivery?.state === 'rejected') result = { status: 'rejected' };
         else if (unavailable) { message = await sendStep(this.kernel, this.client, guard, local, remote, messageStep, messagePrompt, 'next_turn', true); continue; }
-        else throw new Error('Message delivery remains unknown');
+        else { if (!this.kernel.reconcileDelivery(guard, messageStep)) throw new DeliveryFailure('delivery_unknown'); throw new Error('Message delivery remains unknown'); }
       }
       if (result.status === 'pending') {
         const next = await progressFingerprint(a.path);
@@ -125,7 +125,7 @@ export class Pipeline {
         if (result.status === 'unknown' || result.latestResult?.terminalReason === 'unknown') throw new Error('Message result remains unknown');
         this.kernel.sessionState(guard, local, 'idle');
         const health = this.doctor.observeFailure(config.provider, remote, result.latestResult?.publicAnswer ?? '');
-        if (health === 'down' || health === 'throttled' || health === 'needs_owner') { this.move(a, 'suspended', `provider ${health}; step=${originalStep}`); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
+        if (health === 'down' || health === 'throttled' || health === 'needs_owner') { this.move(a, 'suspended', `provider ${health}`, originalStep); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
         throw new TurnFailure(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
       }
       this.kernel.sessionState(guard, local, 'idle');

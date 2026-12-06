@@ -290,7 +290,7 @@ export class Kernel {
       return true;
     });
   }
-  transition(guard: Guard, next: Phase, reason: string): boolean {
+  transition(guard: Guard, next: Phase, reason: string, step?: string): boolean {
     return transaction(this.db, () => {
       const row = this.db.prepare('SELECT task_id, lease, phase, head_sha FROM attempt WHERE id = ?').get(guard.attemptId) as
         { task_id: string; lease: number; phase: Phase; head_sha: string | null } | undefined;
@@ -308,7 +308,7 @@ export class Kernel {
       this.db.prepare('UPDATE attempt SET phase = ?, phase_since = ?, ended_at = ?, end_reason = ? WHERE id = ?')
         .run(next, now, terminal ? now : null, terminal ? reason : null, guard.attemptId);
       this.db.prepare('INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(now, row.task_id, guard.attemptId, 'kernel', 'transition', JSON.stringify({ from: row.phase, to: next, reason }));
+        .run(now, row.task_id, guard.attemptId, 'kernel', 'transition', JSON.stringify({ from: row.phase, to: next, reason, ...(step ? { step } : {}) }));
       return true;
     });
   }

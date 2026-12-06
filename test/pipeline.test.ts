@@ -171,7 +171,7 @@ it('runs three independent tasks concurrently on separate slots', async () => {
   } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-it('reconciles an in-flight turn after reopening the database without resending', async () => {
+it.each(['unknown', 'lost'])('reconciles an in-flight turn after reopening the database with a %s ledger', async ledger => {
   const root = await mkdtemp(join(tmpdir(), 'orc-restart-')); const repo = join(root, 'repo'); await mkdir(repo);
   const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
   git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
@@ -180,7 +180,7 @@ it('reconciles an in-flight turn after reopening the database without resending'
   const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
   const fake = new FakeSessions(config.anycode.discoveryFile, async (session, prompt) => {
     if (prompt.startsWith('Review commit')) return '```json\n{"verdict":"APPROVE","findings":[]}\n```';
-    await writeFile(join(session.workspace, 'result'), 'done'); git(session.workspace, 'add', 'result'); git(session.workspace, 'commit', '-m', 'Implement'); return 'done';
+    try { await readFile(join(session.workspace, 'result')); return 'done'; } catch { await writeFile(join(session.workspace, 'result'), 'done'); git(session.workspace, 'add', 'result'); git(session.workspace, 'commit', '-m', 'Implement'); return 'done'; }
   }, [path!]);
   let db = openDb(join(root, 'state.db')); let kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
   try {
@@ -192,11 +192,11 @@ it('reconciles an in-flight turn after reopening the database without resending'
     const prompt = 'Work only in this directory. Do not modify protected paths: []. Commit the work with a clear message.\n\nA\n\nwork';
     const message = await sendStep(kernel, client, executing, local, remote, 'execute-0', prompt, 'next_turn');
     for (;;) { const result = await client.call<{ status: string }>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1 }); if (result.status === 'done') break; await systemClock.sleep(10); }
-    fake.makeResultUnknown(message); db.close();
+    if (ledger === 'unknown') fake.makeResultUnknown(message); else fake.forgetLedger(); db.close();
     db = openDb(join(root, 'state.db')); kernel = new Kernel(db, systemClock, config.instance, config.checks);
     await new Pipeline(db, kernel, client, slots, config, systemClock).run(start.attemptId);
     expect(db.prepare('SELECT state FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready' });
-    expect(fake.deliveries).toHaveLength(2);
+    expect(fake.deliveries).toHaveLength(ledger === 'unknown' ? 2 : 3); if (ledger === 'lost') expect(fake.deliveries[0]).toBe(fake.deliveries[1]);
   } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 

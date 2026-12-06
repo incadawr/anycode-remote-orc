@@ -48,6 +48,7 @@ export class FakeSessions {
   }
   async rotate(): Promise<void> { this.token = randomUUID(); await this.publish(); }
   async restart(): Promise<void> { await this.close(); this.token = randomUUID(); await this.start(); }
+  forgetLedger(): void { this.messages.clear(); this.keys.clear(); this.correlations.clear(); for (const session of this.sessions.values()) delete session.latestResult; }
   makeResultUnknown(messageId: string): void { const message = this.messages.get(messageId); if (!message) throw new Error('Message unavailable'); message.state = 'unknown'; }
   async close(): Promise<void> { if (this.http) await new Promise<void>((resolve, reject) => this.http!.close(e => e ? reject(e) : resolve())); }
   private async call(name: string, args: Record<string, unknown>): Promise<unknown> {
