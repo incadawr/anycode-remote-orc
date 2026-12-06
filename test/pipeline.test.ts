@@ -955,3 +955,67 @@ it("does not resend a completed execution when the server ledger is lost during 
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+it("parks an approved attempt when trusted acceptance evidence is incomplete", async () => {
+  const root = await mkdtemp(join(tmpdir(), "orc-incomplete-"));
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+  git(repo, "init", "-b", "main");
+  git(repo, "config", "user.name", "Test");
+  git(repo, "config", "user.email", "test@example.invalid");
+  await writeFile(join(repo, "seed"), "seed");
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "seed");
+  const config = configSchema.parse({
+    repo: { path: repo },
+    slots: { dir: join(root, "slots"), count: 1 },
+    anycode: { discoveryFile: join(root, "discovery") },
+    roles: { executor: { engine: "core", provider: "p" }, reviewer: { engine: "core", provider: "p" } },
+    checks: { default: { commands: [] } },
+    dataDir: join(root, "data"),
+  });
+  const slots = new Slots({
+    repoPath: repo,
+    slotsDir: config.slots.dir,
+    count: 1,
+    baseBranch: "main",
+    branchPrefix: "orc/",
+    keepPaths: [],
+  });
+  const [path] = await slots.init();
+  const fake = new FakeSessions(
+    config.anycode.discoveryFile,
+    async (session, prompt) => {
+      if (prompt.startsWith("Review commit")) return '```json\n{"verdict":"APPROVE","findings":[]}\n```';
+      await writeFile(join(session.workspace, "result"), "done");
+      git(session.workspace, "add", "result");
+      git(session.workspace, "commit", "-m", "Implement");
+      return "done";
+    },
+    [path!],
+  );
+  const db = openDb(":memory:");
+  const kernel = new Kernel(db, systemClock, config.instance, {});
+  const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start();
+    kernel.registerSlot("slot-1", path!);
+    kernel.importTask({ id: "a", title: "A", body: "work", priority: 1, deps: [], checksProfile: "default" });
+    const attempt = kernel.startAttempt("a")!;
+    await new Pipeline(db, kernel, client, slots, config, systemClock).run(attempt.attemptId);
+    expect(db.prepare("SELECT state FROM task WHERE id = 'a'").get()).toMatchObject({ state: "parked" });
+    expect(db.prepare("SELECT phase, end_reason FROM attempt WHERE id = ?").get(attempt.attemptId)).toMatchObject({
+      phase: "failed",
+      end_reason: "acceptance_incomplete",
+    });
+    expect(db.prepare("SELECT verdict FROM review WHERE attempt_id = ?").get(attempt.attemptId)).toMatchObject({
+      verdict: "APPROVE",
+    });
+  } finally {
+    await client.close();
+    await fake.close();
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

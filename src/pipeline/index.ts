@@ -561,7 +561,7 @@ export class Pipeline {
         await writeFile(rawPath, answer);
         this.kernel.recordReview(g, { sha: a.head_sha, ...review, rawPath });
         if (review.verdict === "APPROVE") {
-          if (!this.kernel.finish(g)) throw new Error("Acceptance evidence incomplete");
+          if (!this.kernel.finish(g)) this.kernel.park(g, "acceptance_incomplete");
           return;
         }
         if (!this.kernel.rework(g, JSON.stringify(review.findings), this.config.limits.maxRework)) {
