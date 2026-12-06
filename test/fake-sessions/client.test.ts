@@ -56,7 +56,7 @@ it('denies unmatched and human-only approvals and journals the outcomes', async 
     fake.approvals.push({ sessionId: session.sessionId, approvalId: 'one', tool: 'Bash', description: 'command', answerable: true });
     await approvePending(client, kernel, session.sessionId, 'reviewer', []);
     fake.approvals.push({ sessionId: session.sessionId, approvalId: 'two', tool: 'AskUserQuestion', description: 'question', answerable: false });
-    await approvePending(client, kernel, session.sessionId, 'reviewer', []);
+    await expect(approvePending(client, kernel, session.sessionId, 'reviewer', [])).rejects.toThrow('human intervention');
     expect(fake.approvals).toHaveLength(0);
     const rows = db.prepare("SELECT data_json FROM event WHERE type = 'approval'").all() as Array<{data_json: string}>;
     expect(rows.map(row => JSON.parse(row.data_json).decision)).toEqual(['deny', 'deny']);
@@ -88,4 +88,28 @@ it('reconciles an existing session by deterministic handle after a lost response
     expect(fake.deliveries).toHaveLength(2);
     expect((await client.call<{sessions: unknown[]}>('list_sessions')).sessions).toHaveLength(1);
   } finally { db.close(); await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('resends a lost ledger entry with the original idempotency key and bounds reconciliation', async () => {
+  const db = openDb(':memory:');
+  const kernel = new Kernel(db, { now: () => 1, sleep: async () => {} });
+  db.prepare("INSERT INTO task (id, title, body_md, lease, state, created_at, updated_at) VALUES ('t','T','',1,'running',0,0)").run();
+  db.prepare("INSERT INTO attempt (id, task_id, n, lease, phase, started_at, phase_since) VALUES ('a','t',1,1,'executing',0,0)").run();
+  const guard = { attemptId: 'a', lease: 1, expectedPhase: 'executing' as const };
+  const session = kernel.sessionIntent(guard, 'executor', 'core'); kernel.bindSession(guard, session.id, 'remote');
+  const intent = kernel.messageIntent(guard, session.id, 'execute', 'work', 'next_turn'); kernel.markMessage(guard, intent.key, 'prepared', 'sending');
+  const sent: string[] = [];
+  const mock = { call: async (name: string, args: Record<string, unknown>) => {
+    if (name === 'wait_for_result') throw new Error('Message unavailable');
+    if (name === 'send_message') { sent.push(String(args.idempotencyKey)); return { state: 'acknowledged', envelope: { messageId: 'new' } }; }
+    throw new Error(name);
+  } } as unknown as SessionsClient;
+  try {
+    expect(await sendStep(kernel, mock, guard, session.id, 'remote', 'execute', 'work', 'next_turn')).toBe('new');
+    expect(sent).toEqual([intent.key]);
+    await sendStep(kernel, mock, guard, session.id, 'remote', 'execute', 'work', 'next_turn', true);
+    await sendStep(kernel, mock, guard, session.id, 'remote', 'execute', 'work', 'next_turn', true);
+    await expect(sendStep(kernel, mock, guard, session.id, 'remote', 'execute', 'work', 'next_turn', true)).rejects.toThrow('delivery_unknown');
+    expect(sent).toEqual([intent.key, intent.key, intent.key]);
+  } finally { db.close(); }
 });

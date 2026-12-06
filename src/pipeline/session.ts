@@ -1,6 +1,7 @@
 import type { Guard, Kernel } from '../kernel/index.js';
 import { DeliveryUnknownError, type SessionsClient } from '../anycode/client.js';
 
+export class DeliveryFailure extends Error {}
 export interface Role { engine: 'core' | 'codex' | 'claude'; model?: string; effort?: string }
 export async function ensureSession(kernel: Kernel, client: SessionsClient, guard: Guard, roleName: 'executor' | 'reviewer', role: Role, workspace: string): Promise<string> {
   const intent = kernel.sessionIntent(guard, roleName, role.engine, role.model);
@@ -40,21 +41,23 @@ export async function closeOrphans(kernel: Kernel, client: SessionsClient): Prom
   }
 }
 
-export async function sendStep(kernel: Kernel, client: SessionsClient, guard: Guard, localSessionId: string, remoteSessionId: string, step: string, payload: string, mode: 'next_turn' | 'steer'): Promise<string> {
+export async function sendStep(kernel: Kernel, client: SessionsClient, guard: Guard, localSessionId: string, remoteSessionId: string, step: string, payload: string, mode: 'next_turn' | 'steer', force = false): Promise<string> {
   const intent = kernel.messageIntent(guard, localSessionId, step, payload, mode);
-  if (intent.state === 'delivered' && intent.messageId) return intent.messageId;
-  if (intent.state === 'sending') {
-    const result = await client.call<{ messageId?: string }>('wait_for_result', { sessionId: remoteSessionId, correlationId: intent.key, timeoutMs: 1 });
-    if (!result.messageId) throw new Error('Message delivery remains unknown');
-    kernel.markMessage(guard, intent.key, 'sending', 'delivered', result.messageId);
-    return result.messageId;
+  if (intent.state === 'delivered' && intent.messageId && !force) return intent.messageId;
+  if (intent.state === 'sending' && !force) {
+    try {
+      const result = await client.call<{ messageId?: string }>('wait_for_result', { sessionId: remoteSessionId, correlationId: intent.key, timeoutMs: 1 });
+      if (result.messageId) { kernel.markMessage(guard, intent.key, 'sending', 'delivered', result.messageId); return result.messageId; }
+      throw new Error('Message unavailable');
+    } catch (error) { if (!/Message unavailable|not_found/i.test(String(error))) throw error; force = true; }
   }
-  if (intent.state !== 'prepared') throw new Error('Invalid message intent state');
-  kernel.markMessage(guard, intent.key, 'prepared', 'sending');
+  if (force && !kernel.reconcileDelivery(guard, step)) throw new DeliveryFailure('delivery_unknown');
+  if (intent.state === 'prepared') kernel.markMessage(guard, intent.key, 'prepared', 'sending');
+  else if (!force) throw new Error('Invalid message intent state');
   const result = await client.call<{ state: string; envelope?: { messageId?: string } }>('send_message', {
     sessionId: remoteSessionId, payload, mode, idempotencyKey: intent.key, correlationId: intent.key,
   });
   if (!['queued', 'acknowledged'].includes(result.state) || !result.envelope?.messageId) throw new Error('Message delivery not confirmed; reconcile before sending');
-  kernel.markMessage(guard, intent.key, 'sending', 'delivered', result.envelope.messageId);
+  kernel.replaceMessage(guard, intent.key, result.envelope.messageId);
   return result.envelope.messageId;
 }

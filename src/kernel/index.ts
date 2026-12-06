@@ -174,14 +174,11 @@ export class Kernel {
     }, ['checking', 'reviewing']);
   }
 
-  infraRetry(guard: Guard, maximum: number): boolean {
+  hardTimeout(guard: Guard, step: string): boolean {
     return this.guardedTransaction(guard, () => {
-      const a = this.db.prepare('SELECT task_id FROM attempt WHERE id = ?').get(guard.attemptId) as { task_id: string };
-      const t = this.db.prepare('SELECT infra_retries_used FROM task WHERE id = ?').get(a.task_id) as { infra_retries_used: number };
-      if (t.infra_retries_used >= maximum) return false;
-      this.db.prepare('UPDATE task SET infra_retries_used = infra_retries_used + 1, updated_at = ? WHERE id = ?').run(this.clock.now(), a.task_id);
-      this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'watchdog', 'hard_timeout', '{}')").run(this.clock.now(), a.task_id, guard.attemptId);
-      return true;
+      const count = this.db.prepare("SELECT COUNT(*) AS n FROM event WHERE attempt_id = ? AND type = 'hard_timeout' AND json_extract(data_json, '$.step') = ?").get(guard.attemptId, step) as { n: number };
+      this.db.prepare("INSERT INTO event (ts, attempt_id, source, type, data_json) VALUES (?, ?, 'watchdog', 'hard_timeout', ?)").run(this.clock.now(), guard.attemptId, JSON.stringify({ step }));
+      return count.n === 0;
     });
   }
   failInfra(guard: Guard, reason: string, maximum: number): void {
@@ -270,6 +267,20 @@ export class Kernel {
     });
   }
 
+  replaceMessage(guard: Guard, key: string, messageId: string): void {
+    this.guardedTransaction(guard, () => {
+      const result = this.db.prepare("UPDATE message_intent SET state = 'delivered', message_id = ? WHERE key = ? AND attempt_id = ? AND lease = ? AND state IN ('sending','delivered')").run(messageId, key, guard.attemptId, guard.lease);
+      if (result.changes !== 1) throw new Error('Message reconciliation rejected');
+    });
+  }
+  reconcileDelivery(guard: Guard, step: string): boolean {
+    return this.guardedTransaction(guard, () => {
+      const count = this.db.prepare("SELECT COUNT(*) AS n FROM event WHERE attempt_id = ? AND type = 'delivery_reconcile' AND json_extract(data_json, '$.step') = ?").get(guard.attemptId, step) as { n: number };
+      if (count.n >= 3) return false;
+      this.db.prepare("INSERT INTO event (ts, attempt_id, source, type, data_json) VALUES (?, ?, 'kernel', 'delivery_reconcile', ?)").run(this.clock.now(), guard.attemptId, JSON.stringify({ step }));
+      return true;
+    });
+  }
   transition(guard: Guard, next: Phase, reason: string): boolean {
     return transaction(this.db, () => {
       const row = this.db.prepare('SELECT task_id, lease, phase, head_sha FROM attempt WHERE id = ?').get(guard.attemptId) as
