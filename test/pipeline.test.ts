@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import { Pipeline } from '../src/pipeline/index.js';
 import { configSchema } from '../src/config.js';
 import { systemClock } from '../src/util/clock.js';
 import { ensureSession, sendStep } from '../src/pipeline/session.js';
+import { Doctor } from '../src/doctor/index.js';
 
 it('executes a task, verifies checks and accepts a review on the commit', async () => {
   const root = await mkdtemp(join(tmpdir(), 'orc-pipeline-')); const repo = join(root, 'repo'); await mkdir(repo);
@@ -85,22 +87,26 @@ it('suspends work during provider outage and resumes without an infra retry', as
   const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
   git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
   await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
-  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [{ name: 'check', cmd: 'test -f result' }] } }, dataDir: join(root, 'data') });
+  let status = 503; const probeServer = createServer((_req, res) => res.writeHead(status).end()); await new Promise<void>((ok, fail) => probeServer.once('error', fail).listen(0, '127.0.0.1', ok));
+  const port = (probeServer.address() as { port: number }).port;
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, providers: [{ id: 'p', probe: { url: `http://127.0.0.1:${port}/models` } }], limits: { healthyProbes: 2 }, checks: { default: { commands: [{ name: 'check', cmd: 'test -f result' }] } }, dataDir: join(root, 'data') });
   const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile); const doctor = new Doctor(db, systemClock, config); let failed = false;
   const fake = new FakeSessions(config.anycode.discoveryFile, async (session, prompt) => {
     if (prompt.startsWith('Review commit')) return '```json\n{"verdict":"APPROVE","findings":[]}\n```';
+    if (!failed) { failed = true; await doctor.probe(config.providers[0]!); throw new Error('503 provider outage'); }
     await writeFile(join(session.workspace, 'result'), 'done'); git(session.workspace, 'add', 'result'); git(session.workspace, 'commit', '-m', 'Implement'); return 'done';
   }, [path!]);
-  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
   try {
     await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
-    db.prepare("INSERT INTO provider (id, state) VALUES ('p', 'down')").run();
-    const guard = kernel.startAttempt('a')!; const pipeline = new Pipeline(db, kernel, client, slots, config, systemClock);
+    const guard = kernel.startAttempt('a')!; const pipeline = new Pipeline(db, kernel, client, slots, config, systemClock, doctor);
     await expect(pipeline.run(guard.attemptId)).rejects.toThrow('provider suspended');
     expect(db.prepare('SELECT phase FROM attempt WHERE id = ?').get(guard.attemptId)).toMatchObject({ phase: 'suspended' });
-    db.prepare("UPDATE provider SET state = 'up' WHERE id = 'p'").run(); await pipeline.run(guard.attemptId);
+    status = 200; expect(await doctor.probe(config.providers[0]!)).toBe('down'); expect(await doctor.probe(config.providers[0]!)).toBe('up'); await pipeline.run(guard.attemptId);
     expect(db.prepare('SELECT state, infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready', infra_retries_used: 0 });
-  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+    const incident = db.prepare('SELECT affected_attempts, revived FROM incident').get() as { affected_attempts: string; revived: string };
+    expect(JSON.parse(incident.affected_attempts)).toContain(guard.attemptId); expect(JSON.parse(incident.revived)).toContain(guard.attemptId);
+  } finally { await client.close(); await fake.close(); probeServer.closeAllConnections(); await new Promise<void>(ok => probeServer.close(() => ok())); db.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 it('steers a hanging turn, cancels and parks on a second hard timeout', async () => {

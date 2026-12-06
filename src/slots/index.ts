@@ -32,11 +32,12 @@ export class Slots {
     }
     return result;
   }
-  async plan(taskId: string, attempt: number): Promise<{ baseSha: string; branch: string }> {
+  async plan(taskId: string, attempt: number, resumeSha?: string): Promise<{ baseSha: string; branch: string }> {
     if (!/^[A-Za-z0-9._-]+$/.test(taskId) || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error('Invalid task or attempt');
     const repo = await realpath(this.config.repoPath);
     const remotes = await git(repo, 'remote'); if (remotes) await git(repo, 'fetch', '--all', '--prune');
-    const baseSha = await git(repo, 'rev-parse', '--verify', `${this.config.baseBranch}^{commit}`);
+    if (resumeSha && !/^[0-9a-f]{40,64}$/.test(resumeSha)) throw new Error('Invalid resume SHA');
+    const baseSha = await git(repo, 'rev-parse', '--verify', `${resumeSha ?? this.config.baseBranch}^{commit}`);
     const branch = `${this.config.branchPrefix}${taskId}-a${attempt}`;
     await git(repo, 'check-ref-format', '--branch', branch);
     const branches = await git(repo, 'for-each-ref', '--format=%(refname)', `refs/heads/${branch}`);

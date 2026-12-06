@@ -12,8 +12,18 @@ import type { Slots } from '../slots/index.js';
 export type Health = 'up' | 'down' | 'throttled' | 'needs_owner' | 'unknown';
 export class Doctor {
   private readonly successes = new Map<string, number>();
+  private readonly failures = new Map<string, Set<string>>();
   private readonly db: DatabaseSync; private readonly clock: Clock; private readonly config: Config;
   constructor(db: DatabaseSync, clock: Clock, config: Config) { this.db = db; this.clock = clock; this.config = config; }
+  observeFailure(providerId: string, sessionId: string, text: string): Health {
+    if (/\b(401|403)\b|unauthori[sz]ed|invalid.api.key/i.test(text)) return this.record(providerId, 'needs_owner');
+    if (/\b429\b|rate.limit|too many requests/i.test(text)) return this.record(providerId, 'throttled');
+    if (/\b5\d\d\b|network|unreachable|timeout|timed out|connection (?:refused|reset)/i.test(text)) {
+      const failures = this.failures.get(providerId) ?? new Set<string>(); failures.add(sessionId); this.failures.set(providerId, failures);
+      if (failures.size >= 2) return this.record(providerId, 'down');
+    }
+    return (this.db.prepare('SELECT state FROM provider WHERE id = ?').get(providerId) as { state: Health } | undefined)?.state ?? 'unknown';
+  }
   async probe(provider: Config['providers'][number]): Promise<Health> {
     if (!provider.probe) return 'unknown';
     let result: Health;
@@ -35,10 +45,11 @@ export class Doctor {
       const n = (this.successes.get(providerId) ?? 0) + 1; this.successes.set(providerId, n);
       if (n < this.config.limits.healthyProbes) result = 'down';
     } else if (result !== 'up') this.successes.delete(providerId);
+    if (result === 'up') this.failures.delete(providerId);
     this.db.prepare('INSERT INTO provider (id, state, last_ok_at, last_err_at, err_class, outage_started_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, last_ok_at = COALESCE(excluded.last_ok_at, provider.last_ok_at), last_err_at = COALESCE(excluded.last_err_at, provider.last_err_at), err_class = excluded.err_class, outage_started_at = CASE WHEN excluded.state = ? THEN COALESCE(provider.outage_started_at, excluded.outage_started_at) ELSE NULL END')
       .run(providerId, result, result === 'up' ? now : null, result !== 'up' ? now : null, result === 'up' ? null : result, result === 'down' ? now : null, 'down');
     if (result === 'down' && previous?.state !== 'down') this.db.prepare('INSERT INTO incident (id, provider, started_at) VALUES (?, ?, ?)').run(randomUUID(), providerId, now);
-    if (result === 'up' && previous?.state === 'down') this.db.prepare('UPDATE incident SET ended_at = ? WHERE provider = ? AND ended_at IS NULL').run(now, providerId);
+    if (result === 'up') this.db.prepare('UPDATE incident SET ended_at = ? WHERE provider = ? AND ended_at IS NULL').run(now, providerId);
     return result;
   }
   async probeAll(): Promise<Record<string, Health>> { return Object.fromEntries(await Promise.all(this.config.providers.map(async p => [p.id, await this.probe(p)] as const))); }

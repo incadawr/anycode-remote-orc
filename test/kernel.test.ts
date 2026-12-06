@@ -26,4 +26,25 @@ describe('kernel transition fencing', () => {
     expect(db.prepare('SELECT count(*) AS n FROM event').get()).toMatchObject({ n: 3 });
     db.close();
   });
+  it('counts turn usage once and journals stale evidence requests', () => {
+    const db = openDb(':memory:'); const kernel = new Kernel(db, { now: () => 10, sleep: async () => {} });
+    db.prepare("INSERT INTO run (id, started_at, until) VALUES ('r', 0, 100)").run();
+    db.prepare("INSERT INTO task (id, title, body_md, lease, state, created_at, updated_at) VALUES ('t', 'T', '', 2, 'running', 0, 0)").run();
+    db.prepare("INSERT INTO attempt (id, task_id, n, lease, phase, run_id, started_at, phase_since) VALUES ('a', 't', 1, 2, 'executing', 'r', 0, 0)").run();
+    const guard = { attemptId: 'a', lease: 2, expectedPhase: 'executing' as const };
+    kernel.recordUsage(guard, 'message', 10, 0.1); kernel.recordUsage(guard, 'message', 10, 0.1);
+    expect(db.prepare('SELECT tokens_used, usd_used FROM run WHERE id = ?').get('r')).toMatchObject({ tokens_used: 10, usd_used: 0.1 });
+    expect(() => kernel.setHead({ ...guard, lease: 1 }, 'a'.repeat(40))).toThrow('Stale transition guard');
+    expect(db.prepare("SELECT count(*) AS n FROM event WHERE type = 'transition_rejected'").get()).toMatchObject({ n: 1 }); db.close();
+  });
+  it('retries an infrastructure failure from the last recorded head while preserving the original base', () => {
+    const db = openDb(':memory:'); const kernel = new Kernel(db, { now: () => 10, sleep: async () => {} });
+    kernel.registerSlot('slot-1', '/slot-1'); kernel.importTask({ id: 'a', title: 'A', body: '', priority: 1, deps: [], checksProfile: 'default' });
+    const start = kernel.startAttempt('a')!; kernel.transition(start, 'preparing', 'allocated');
+    const preparing = { ...start, expectedPhase: 'preparing' as const }; kernel.setPrepared(preparing, 'a'.repeat(40), 'orc/a-a1'); kernel.transition(preparing, 'executing', 'prepared');
+    const executing = { ...start, expectedPhase: 'executing' as const }; kernel.setHead(executing, 'b'.repeat(40)); kernel.failInfra(executing, 'session_lost', 1);
+    const retry = kernel.startAttempt('a')!;
+    expect(db.prepare('SELECT base_sha, start_sha FROM attempt WHERE id = ?').get(retry.attemptId)).toMatchObject({ base_sha: 'a'.repeat(40), start_sha: 'b'.repeat(40) });
+    expect(db.prepare('SELECT infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ infra_retries_used: 1 }); db.close();
+  });
 });

@@ -13,6 +13,7 @@ import { approvePending } from '../approver/index.js';
 import { assertCleanHead, protectedChanges, runCheck } from './checks.js';
 import { parseReview } from './review.js';
 import { ensureSession, sendStep } from './session.js';
+import { Doctor } from '../doctor/index.js';
 
 const exec = promisify(execFile);
 async function git(cwd: string, ...args: string[]) { return (await exec('git', args, { cwd, maxBuffer: 8 * 1024 * 1024 })).stdout.trim(); }
@@ -24,16 +25,18 @@ async function progressFingerprint(cwd: string): Promise<string> {
   }
   return hash.digest('hex');
 }
-type Attempt = { id: string; task_id: string; n: number; lease: number; phase: Phase; base_sha: string | null; head_sha: string | null; branch: string | null; path: string; title: string; body_md: string; checks_profile: string; rework_used: number };
+type Attempt = { id: string; task_id: string; n: number; lease: number; phase: Phase; base_sha: string | null; start_sha: string | null; head_sha: string | null; branch: string | null; path: string; title: string; body_md: string; checks_profile: string; rework_used: number };
+export class TurnFailure extends Error {}
 
 export class Pipeline {
   readonly db: DatabaseSync; readonly kernel: Kernel; readonly client: SessionsClient; readonly slots: Slots; readonly config: Config; readonly clock: Clock;
   private nextRevive = 0;
+  private readonly doctor: Doctor;
   private readonly stopping = new AbortController();
   stop(): void { this.stopping.abort(); }
   private readonly roleActive = { executor: 0, reviewer: 0 };
   private readonly roleWaiters: Record<'executor' | 'reviewer', Array<() => void>> = { executor: [], reviewer: [] };
-  constructor(db: DatabaseSync, kernel: Kernel, client: SessionsClient, slots: Slots, config: Config, clock: Clock) { this.db = db; this.kernel = kernel; this.client = client; this.slots = slots; this.config = config; this.clock = clock; }
+  constructor(db: DatabaseSync, kernel: Kernel, client: SessionsClient, slots: Slots, config: Config, clock: Clock, doctor?: Doctor) { this.db = db; this.kernel = kernel; this.client = client; this.slots = slots; this.config = config; this.clock = clock; this.doctor = doctor ?? new Doctor(db, clock, config); }
   private attempt(id: string): Attempt {
     const row = this.db.prepare('SELECT a.*, s.path, t.title, t.body_md, t.checks_profile, t.rework_used FROM attempt a JOIN task t ON t.id = a.task_id JOIN slot s ON s.id = a.slot WHERE a.id = ?').get(id) as unknown as Attempt | undefined;
     if (!row) throw new Error('Attempt unavailable'); return row;
@@ -72,7 +75,17 @@ export class Pipeline {
     for (;;) {
       if (this.stopping.signal.aborted) throw new Error('run window ended');
       const approvals = await approvePending(this.client, this.kernel, remote, role, this.config.approvals);
-      const result = await this.client.call<{status: string; latestResult?: { publicAnswer?: string; terminalReason?: string; usage?: { totalTokens?: number; usd?: number } }}>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1000 });
+      type TurnResult = { status: string; latestResult?: { publicAnswer?: string; terminalReason?: string; usage?: { totalTokens?: number; usd?: number }; source?: string; requestId?: string; deliveredMessageIds?: string[] } };
+      let result: TurnResult;
+      try { result = await this.client.call<TurnResult>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1000 }); }
+      catch (error) {
+        if (!String(error).includes('Message unavailable')) throw error;
+        await this.client.call('get_session_status', { sessionId: remote });
+        const latest = await this.client.call<{ latestResult?: TurnResult['latestResult'] }>('get_session_result', { sessionId: remote });
+        const correlated = latest.latestResult?.source === 'live_turn' && (latest.latestResult.requestId === message || latest.latestResult.deliveredMessageIds?.includes(message));
+        if (!correlated) throw new Error('Message delivery remains unknown');
+        result = { status: 'done', latestResult: latest.latestResult };
+      }
       if (result.status === 'pending') {
         const next = await progressFingerprint(a.path);
         if (next !== fingerprint || approvals) { since = this.clock.now(); soft = false; fingerprint = next; }
@@ -90,9 +103,11 @@ export class Pipeline {
         await this.clock.sleep(100); continue;
       }
       if (result.status !== 'done' || result.latestResult?.terminalReason !== 'completed') {
-        const provider = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(config.provider) as { state: string } | undefined;
-        if (provider?.state === 'down') { this.move(a, 'suspended', 'provider down'); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
-        throw new Error(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
+        if (this.stopping.signal.aborted) throw new Error('run window ended');
+        if (result.status === 'unknown' || result.latestResult?.terminalReason === 'unknown') throw new Error('Message result remains unknown');
+        const health = this.doctor.observeFailure(config.provider, remote, result.latestResult?.publicAnswer ?? '');
+        if (health === 'down' || health === 'throttled' || health === 'needs_owner') { this.move(a, 'suspended', `provider ${health}`); this.kernel.incidentAttempt(config.provider, a.id, false); throw new Error('provider suspended'); }
+        throw new TurnFailure(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
       }
       const usage = result.latestResult?.usage;
       if (usage && (typeof usage.totalTokens === 'number' || typeof usage.usd === 'number')) this.kernel.recordUsage(guard, message, usage.totalTokens ?? 0, usage.usd ?? 0);
@@ -118,13 +133,13 @@ export class Pipeline {
         this.move(a, previous, 'provider recovered'); this.kernel.incidentAttempt(provider, a.id, true); continue;
       }
       if (a.phase === 'preparing') {
-        if (!a.base_sha || !a.branch) { const plan = await this.slots.plan(a.task_id, a.n); this.kernel.setPrepared(g, plan.baseSha, plan.branch); continue; }
-        await this.slots.prepare(a.path, a.task_id, a.n, { baseSha: a.base_sha, branch: a.branch });
+        if (!a.base_sha || !a.branch) { const plan = await this.slots.plan(a.task_id, a.n, a.start_sha ?? undefined); this.kernel.setPrepared(g, a.base_sha ?? plan.baseSha, plan.branch, plan.baseSha); continue; }
+        await this.slots.prepare(a.path, a.task_id, a.n, { baseSha: a.start_sha ?? a.base_sha, branch: a.branch });
         this.move(a, 'executing', 'slot prepared'); continue;
       }
       if (a.phase === 'executing') {
-        const last = this.db.prepare("SELECT data_json FROM event WHERE attempt_id = ? AND type = 'rework' ORDER BY id DESC LIMIT 1").get(a.id) as { data_json: string } | undefined;
-        const failed = this.db.prepare("SELECT log_path FROM check_run WHERE attempt_id = ? AND state = 'failed' ORDER BY rowid DESC LIMIT 1").get(a.id) as { log_path: string | null } | undefined;
+        const last = this.db.prepare("SELECT data_json FROM event WHERE task_id = ? AND type = 'rework' ORDER BY id DESC LIMIT 1").get(a.task_id) as { data_json: string } | undefined;
+        const failed = this.db.prepare("SELECT c.log_path FROM check_run c JOIN attempt a ON a.id = c.attempt_id WHERE a.task_id = ? AND c.state = 'failed' ORDER BY c.rowid DESC LIMIT 1").get(a.task_id) as { log_path: string | null } | undefined;
         const checkOutput = failed?.log_path ? await readFile(failed.log_path, 'utf8').then(text => text.slice(0, 16000)).catch(() => '') : '';
         const taskPrompt = a.rework_used ? await this.prompt('rework', { findings: last?.data_json ?? '', checkOutput }) : await this.prompt('executor', { protectedPaths: JSON.stringify(profile.protectedPaths), title: a.title, body: a.body_md });
         await this.turn(a, 'executor', `execute-${a.rework_used}`, taskPrompt);
