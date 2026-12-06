@@ -14,7 +14,7 @@ export function openDb(path: string): DatabaseSync {
     CREATE TABLE IF NOT EXISTS attempt (
       id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES task(id), n INTEGER NOT NULL,
       lease INTEGER NOT NULL, phase TEXT NOT NULL, base_sha TEXT, head_sha TEXT,
-      slot TEXT, branch TEXT, started_at INTEGER NOT NULL, phase_since INTEGER NOT NULL,
+      slot TEXT, branch TEXT, run_id TEXT, started_at INTEGER NOT NULL, phase_since INTEGER NOT NULL,
       ended_at INTEGER, end_reason TEXT, UNIQUE(task_id, n)
     );
     CREATE TABLE IF NOT EXISTS session (
@@ -59,6 +59,8 @@ export function openDb(path: string): DatabaseSync {
       state TEXT NOT NULL, message_id TEXT, created_at INTEGER NOT NULL
     );
   `);
+  const columns = db.prepare('PRAGMA table_info(attempt)').all() as Array<{ name: string }>;
+  if (!columns.some(column => column.name === 'run_id')) db.exec('ALTER TABLE attempt ADD COLUMN run_id TEXT');
   return db;
 }
 

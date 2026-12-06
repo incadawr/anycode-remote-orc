@@ -32,7 +32,18 @@ export class Slots {
     }
     return result;
   }
-  async prepare(slot: string, taskId: string, attempt: number): Promise<{ baseSha: string; branch: string }> {
+  async plan(taskId: string, attempt: number): Promise<{ baseSha: string; branch: string }> {
+    if (!/^[A-Za-z0-9._-]+$/.test(taskId) || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error('Invalid task or attempt');
+    const repo = await realpath(this.config.repoPath);
+    const remotes = await git(repo, 'remote'); if (remotes) await git(repo, 'fetch', '--all', '--prune');
+    const baseSha = await git(repo, 'rev-parse', '--verify', `${this.config.baseBranch}^{commit}`);
+    const branch = `${this.config.branchPrefix}${taskId}-a${attempt}`;
+    await git(repo, 'check-ref-format', '--branch', branch);
+    const branches = await git(repo, 'for-each-ref', '--format=%(refname)', `refs/heads/${branch}`);
+    if (branches.split('\n').includes(`refs/heads/${branch}`)) throw new Error(`Branch already exists: ${branch}`);
+    return { baseSha, branch };
+  }
+  async prepare(slot: string, taskId: string, attempt: number, planned?: { baseSha: string; branch: string }): Promise<{ baseSha: string; branch: string }> {
     if (!/^[A-Za-z0-9._-]+$/.test(taskId) || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error('Invalid task or attempt');
     const path = await realpath(slot);
     const parent = await realpath(this.config.slotsDir);
@@ -41,17 +52,17 @@ export class Slots {
     const common = await realpath(resolve(path, await git(path, 'rev-parse', '--git-common-dir')));
     const expected = await realpath(resolve(repo, await git(repo, 'rev-parse', '--git-common-dir')));
     if (common !== expected) throw new Error('Slot belongs to another repository');
-    const remotes = await git(repo, 'remote');
-    if (remotes) await git(repo, 'fetch', '--all', '--prune');
-    const baseSha = await git(repo, 'rev-parse', '--verify', `${this.config.baseBranch}^{commit}`);
+    const baseSha = planned?.baseSha ?? (await this.plan(taskId, attempt)).baseSha;
     const branch = `${this.config.branchPrefix}${taskId}-a${attempt}`;
+    if (planned && (planned.branch !== branch || !/^[0-9a-f]{40,64}$/.test(baseSha))) throw new Error('Invalid preparation plan');
     await git(repo, 'check-ref-format', '--branch', branch);
     const branches = await git(repo, 'for-each-ref', '--format=%(refname)', `refs/heads/${branch}`);
-    if (branches.split('\n').includes(`refs/heads/${branch}`)) throw new Error(`Branch already exists: ${branch}`);
+    const exists = branches.split('\n').includes(`refs/heads/${branch}`);
+    if (exists && (!planned || await git(repo, 'rev-parse', `refs/heads/${branch}`) !== baseSha)) throw new Error(`Branch already exists: ${branch}`);
     await git(path, 'checkout', '--detach', baseSha);
     await git(path, 'reset', '--hard', baseSha);
     await git(path, 'clean', '-ffdx', ...this.config.keepPaths.flatMap(p => ['-e', p]));
-    await git(path, 'switch', '-c', branch);
+    if (exists) await git(path, 'switch', branch); else await git(path, 'switch', '-c', branch);
     return { baseSha, branch };
   }
 }

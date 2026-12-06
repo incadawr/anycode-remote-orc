@@ -26,6 +26,11 @@ export class Pipeline {
   }
   private guard(a: Attempt): Guard { return { attemptId: a.id, lease: a.lease, expectedPhase: a.phase }; }
   private move(a: Attempt, phase: Phase, reason: string): void { if (!this.kernel.transition(this.guard(a), phase, reason)) throw new Error('Rejected transition'); }
+  private async prompt(name: 'executor' | 'reviewer' | 'rework' | 'nudge', values: Record<string, string> = {}): Promise<string> {
+    const path = this.config.prompts[name] ?? new URL(`../../prompts/${name}.md`, import.meta.url);
+    const template = await readFile(path, 'utf8');
+    return template.replace(/\{\{([A-Za-z]+)\}\}/g, (_match, key: string) => values[key] ?? '').trimEnd();
+  }
   private async turn(a: Attempt, role: 'executor' | 'reviewer', step: string, prompt: string): Promise<string> {
     const guard = this.guard(a); const config = this.config.roles[role];
     const health = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(config.provider) as { state: string } | undefined;
@@ -52,7 +57,7 @@ export class Pipeline {
           message = await sendStep(this.kernel, this.client, guard, local, remote, `${step}-continue`, 'Continue the previous task and finish.', 'next_turn');
           since = this.clock.now(); hardSince = since; soft = false;
         } else if (!soft && elapsed >= this.config.limits.turnSoftMin * 60_000) {
-          await sendStep(this.kernel, this.client, guard, local, remote, `${step}-nudge`, 'Wrap up and commit your work.', 'steer'); soft = true;
+          await sendStep(this.kernel, this.client, guard, local, remote, `${step}-nudge`, await this.prompt('nudge'), 'steer'); soft = true;
         }
         await this.clock.sleep(100); continue;
       }
@@ -80,12 +85,15 @@ export class Pipeline {
         this.move(a, previous, 'provider recovered'); continue;
       }
       if (a.phase === 'preparing') {
-        const prepared = await this.slots.prepare(a.path, a.task_id, a.n);
-        this.kernel.setPrepared(g, prepared.baseSha, prepared.branch); this.move(a, 'executing', 'slot prepared'); continue;
+        if (!a.base_sha || !a.branch) { const plan = await this.slots.plan(a.task_id, a.n); this.kernel.setPrepared(g, plan.baseSha, plan.branch); continue; }
+        await this.slots.prepare(a.path, a.task_id, a.n, { baseSha: a.base_sha, branch: a.branch });
+        this.move(a, 'executing', 'slot prepared'); continue;
       }
       if (a.phase === 'executing') {
         const last = this.db.prepare("SELECT data_json FROM event WHERE attempt_id = ? AND type = 'rework' ORDER BY id DESC LIMIT 1").get(a.id) as { data_json: string } | undefined;
-        const taskPrompt = a.rework_used ? `Fix these findings or failing checks and commit the changes:\n${last?.data_json ?? ''}` : `Work only in this directory. Do not modify protected paths: ${JSON.stringify(profile.protectedPaths)}. Commit the work with a clear message.\n\n${a.title}\n\n${a.body_md}`;
+        const failed = this.db.prepare("SELECT log_path FROM check_run WHERE attempt_id = ? AND state = 'failed' ORDER BY rowid DESC LIMIT 1").get(a.id) as { log_path: string | null } | undefined;
+        const checkOutput = failed?.log_path ? await readFile(failed.log_path, 'utf8').then(text => text.slice(0, 16000)).catch(() => '') : '';
+        const taskPrompt = a.rework_used ? await this.prompt('rework', { findings: last?.data_json ?? '', checkOutput }) : await this.prompt('executor', { protectedPaths: JSON.stringify(profile.protectedPaths), title: a.title, body: a.body_md });
         await this.turn(a, 'executor', `execute-${a.rework_used}`, taskPrompt);
         if (await git(a.path, 'status', '--porcelain', '--untracked-files=all')) await this.turn(a, 'executor', `commit-${a.rework_used}`, 'Commit all your work now.');
         const sha = await git(a.path, 'rev-parse', 'HEAD');
@@ -115,7 +123,7 @@ export class Pipeline {
       }
       if (a.phase === 'reviewing') {
         if (!a.head_sha || !a.base_sha) throw new Error('Missing SHA');
-        const prompt = `Review commit ${a.head_sha} against ${a.base_sha}. Checks passed. End with a fenced json block containing {"verdict":"APPROVE"|"CHANGES","findings":[{"severity","file","line","text"}]}. Do not change files.`;
+        const prompt = await this.prompt('reviewer', { head: a.head_sha, base: a.base_sha });
         let answer = await this.turn(a, 'reviewer', `review-${a.head_sha}`, prompt); let review = parseReview(answer);
         if (!review) { answer = await this.turn(a, 'reviewer', `format-${a.head_sha}`, 'Answer in the required fenced JSON format.'); review = parseReview(answer); }
         await assertCleanHead(a.path, a.head_sha);

@@ -1,11 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
-export function report(db: DatabaseSync): string {
-  const tasks = db.prepare("SELECT * FROM task ORDER BY CASE state WHEN 'ready' THEN 0 WHEN 'parked' THEN 1 ELSE 2 END, priority DESC, id").all() as Array<Record<string, unknown>>;
+export async function writeReport(db: DatabaseSync, dataDir: string): Promise<string> {
+  const path = join(dataDir, 'report.md'); await writeFile(path, report(db)); return path;
+}
+
+export function report(db: DatabaseSync, runId?: string): string {
+  const tasks = (runId ? db.prepare("SELECT * FROM task WHERE id IN (SELECT task_id FROM attempt WHERE run_id = ?) ORDER BY CASE state WHEN 'ready' THEN 0 WHEN 'parked' THEN 1 ELSE 2 END, priority DESC, id").all(runId) : db.prepare("SELECT * FROM task ORDER BY CASE state WHEN 'ready' THEN 0 WHEN 'parked' THEN 1 ELSE 2 END, priority DESC, id").all()) as Array<Record<string, unknown>>;
   const lines = ['# Orchestrator report', ''];
   for (const task of tasks) {
     lines.push(`## ${task.id}: ${task.title}`, '', `State: **${task.state}**`, '');
-    const attempts = db.prepare('SELECT * FROM attempt WHERE task_id = ? ORDER BY n').all(String(task.id)) as Array<Record<string, unknown>>;
+    const attempts = (runId ? db.prepare('SELECT * FROM attempt WHERE task_id = ? AND run_id = ? ORDER BY n').all(String(task.id), runId) : db.prepare('SELECT * FROM attempt WHERE task_id = ? ORDER BY n').all(String(task.id))) as Array<Record<string, unknown>>;
     for (const a of attempts) {
       lines.push(`- Attempt ${a.n}: ${a.phase}; branch: ${a.branch ?? '—'}; commit: ${a.head_sha ?? '—'}; reason: ${a.end_reason ?? '—'}`);
       for (const c of db.prepare('SELECT * FROM check_run WHERE attempt_id = ? ORDER BY rowid').all(String(a.id)) as Array<Record<string, unknown>>) lines.push(`  - Check ${c.name}: ${c.state}, exit ${c.exit_code ?? '—'}; command: \`${c.cmd}\`; log: ${c.log_path ?? '—'}`);

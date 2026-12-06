@@ -58,7 +58,7 @@ export class Kernel {
     });
   }
 
-  startAttempt(taskId: string): Guard | undefined {
+  startAttempt(taskId: string, runId?: string): Guard | undefined {
     return transaction(this.db, () => {
       const task = this.db.prepare('SELECT state, lease, deps FROM task WHERE id = ?').get(taskId) as { state: string; lease: number; deps: string } | undefined;
       if (!task || task.state !== 'queued') return undefined;
@@ -69,7 +69,7 @@ export class Kernel {
       const row = this.db.prepare('SELECT COALESCE(MAX(n), 0) + 1 AS n FROM attempt WHERE task_id = ?').get(taskId) as { n: number };
       const lease = task.lease + 1; const id = randomUUID(); const now = this.clock.now();
       this.db.prepare("UPDATE task SET state = 'running', lease = ?, updated_at = ? WHERE id = ?").run(lease, now, taskId);
-      this.db.prepare("INSERT INTO attempt (id, task_id, n, lease, phase, slot, started_at, phase_since) VALUES (?, ?, ?, ?, 'slot_wait', ?, ?, ?)").run(id, taskId, row.n, lease, slot.id, now, now);
+      this.db.prepare("INSERT INTO attempt (id, task_id, n, lease, phase, slot, run_id, started_at, phase_since) VALUES (?, ?, ?, ?, 'slot_wait', ?, ?, ?, ?)").run(id, taskId, row.n, lease, slot.id, runId ?? null, now, now);
       this.db.prepare('UPDATE slot SET attempt_id = ? WHERE id = ?').run(id, slot.id);
       this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'attempt_started', '{}')").run(now, taskId, id);
       return { attemptId: id, lease, expectedPhase: 'slot_wait' };
