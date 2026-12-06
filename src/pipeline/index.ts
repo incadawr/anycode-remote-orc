@@ -1,0 +1,104 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { execFile } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import type { Config } from '../config.js';
+import { Kernel, type Guard, type Phase } from '../kernel/index.js';
+import type { Clock } from '../util/clock.js';
+import { SessionsClient } from '../anycode/client.js';
+import { Slots } from '../slots/index.js';
+import { approvePending } from '../approver/index.js';
+import { assertCleanHead, protectedChanges, runCheck } from './checks.js';
+import { parseReview } from './review.js';
+import { ensureSession, sendStep } from './session.js';
+
+const exec = promisify(execFile);
+async function git(cwd: string, ...args: string[]) { return (await exec('git', args, { cwd, maxBuffer: 8 * 1024 * 1024 })).stdout.trim(); }
+type Attempt = { id: string; task_id: string; n: number; lease: number; phase: Phase; base_sha: string | null; head_sha: string | null; branch: string | null; path: string; title: string; body_md: string; checks_profile: string; rework_used: number };
+
+export class Pipeline {
+  readonly db: DatabaseSync; readonly kernel: Kernel; readonly client: SessionsClient; readonly slots: Slots; readonly config: Config; readonly clock: Clock;
+  constructor(db: DatabaseSync, kernel: Kernel, client: SessionsClient, slots: Slots, config: Config, clock: Clock) { this.db = db; this.kernel = kernel; this.client = client; this.slots = slots; this.config = config; this.clock = clock; }
+  private attempt(id: string): Attempt {
+    const row = this.db.prepare('SELECT a.*, s.path, t.title, t.body_md, t.checks_profile, t.rework_used FROM attempt a JOIN task t ON t.id = a.task_id JOIN slot s ON s.id = a.slot WHERE a.id = ?').get(id) as unknown as Attempt | undefined;
+    if (!row) throw new Error('Attempt unavailable'); return row;
+  }
+  private guard(a: Attempt): Guard { return { attemptId: a.id, lease: a.lease, expectedPhase: a.phase }; }
+  private move(a: Attempt, phase: Phase, reason: string): void { if (!this.kernel.transition(this.guard(a), phase, reason)) throw new Error('Rejected transition'); }
+  private async turn(a: Attempt, role: 'executor' | 'reviewer', step: string, prompt: string): Promise<string> {
+    const guard = this.guard(a); const config = this.config.roles[role];
+    const remote = await ensureSession(this.kernel, this.client, guard, role, config, a.path);
+    const local = this.kernel.sessionIntent(guard, role, config.engine, config.model).id;
+    const message = await sendStep(this.kernel, this.client, guard, local, remote, step, prompt, 'next_turn');
+    for (;;) {
+      await approvePending(this.client, this.kernel, remote, role, this.config.approvals);
+      const result = await this.client.call<{status: string; latestResult?: { publicAnswer?: string; terminalReason?: string }}>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1000 });
+      if (result.status === 'pending') continue;
+      if (result.status !== 'done' || result.latestResult?.terminalReason !== 'completed') throw new Error(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
+      return result.latestResult.publicAnswer ?? '';
+    }
+  }
+  async run(id: string): Promise<void> {
+    for (;;) {
+      const a = this.attempt(id); const g = this.guard(a);
+      const profile = this.config.checks[a.checks_profile];
+      if (!profile) { this.kernel.park(g, 'unknown_checks_profile'); return; }
+      if (a.phase === 'slot_wait') { this.move(a, 'preparing', 'slot allocated'); continue; }
+      if (a.phase === 'preparing') {
+        const prepared = await this.slots.prepare(a.path, a.task_id, a.n);
+        this.kernel.setPrepared(g, prepared.baseSha, prepared.branch); this.move(a, 'executing', 'slot prepared'); continue;
+      }
+      if (a.phase === 'executing') {
+        const last = this.db.prepare("SELECT data_json FROM event WHERE attempt_id = ? AND type = 'rework' ORDER BY id DESC LIMIT 1").get(a.id) as { data_json: string } | undefined;
+        const taskPrompt = a.rework_used ? `Fix these findings or failing checks and commit the changes:\n${last?.data_json ?? ''}` : `Work only in this directory. Do not modify protected paths: ${JSON.stringify(profile.protectedPaths)}. Commit the work with a clear message.\n\n${a.title}\n\n${a.body_md}`;
+        await this.turn(a, 'executor', `execute-${a.rework_used}`, taskPrompt);
+        if (await git(a.path, 'status', '--porcelain', '--untracked-files=all')) await this.turn(a, 'executor', `commit-${a.rework_used}`, 'Commit all your work now.');
+        const sha = await git(a.path, 'rev-parse', 'HEAD');
+        try { await assertCleanHead(a.path, sha); if (a.rework_used && sha === a.head_sha) throw new Error('No rework commit'); this.kernel.setHead(g, sha); }
+        catch { this.kernel.park(g, 'no_commit'); return; }
+        this.move(a, 'checking', 'executor complete'); continue;
+      }
+      if (a.phase === 'checking') {
+        if (!a.head_sha || !a.base_sha) throw new Error('Missing SHA');
+        const dir = join(this.config.dataDir, 'logs', a.id, a.head_sha); await mkdir(dir, { recursive: true });
+        const changed = await protectedChanges(a.path, a.base_sha, a.head_sha, profile.protectedPaths);
+        const protectedCheck = this.db.prepare("SELECT id FROM check_run WHERE attempt_id = ? AND sha = ? AND name = '@protected' AND cmd = ? AND state = 'passed'").get(a.id, a.head_sha, JSON.stringify(profile.protectedPaths));
+        if (!protectedCheck || changed.length) {
+          await writeFile(join(dir, 'protected.log'), changed.join('\n'));
+          this.kernel.recordCheck(g, { sha: a.head_sha, name: '@protected', cmd: JSON.stringify(profile.protectedPaths), exitCode: changed.length ? 1 : 0, durationMs: 0, logPath: join(dir, 'protected.log'), timedOut: false });
+        }
+        if (changed.length) { this.kernel.park(g, 'protected_path'); return; }
+        let failure = '';
+        for (const check of profile.commands) {
+          const previous = this.db.prepare("SELECT id FROM check_run WHERE attempt_id = ? AND sha = ? AND name = ? AND cmd = ? AND state = 'passed' ORDER BY rowid DESC LIMIT 1").get(a.id, a.head_sha, check.name, check.cmd);
+          if (previous) continue;
+          const result = await runCheck(a.path, a.head_sha, check, dir, this.clock); this.kernel.recordCheck(g, { ...result, sha: a.head_sha });
+          if (result.exitCode !== 0 || result.timedOut) { const log = await readFile(result.logPath, 'utf8'); failure = `${check.name}: ${log.split('\n').find(Boolean) ?? 'failed'}`; break; }
+        }
+        if (failure) { if (!this.kernel.rework(g, failure, this.config.limits.maxRework)) { this.kernel.park(g, failure); return; } continue; }
+        this.move(a, 'reviewing', 'checks passed'); continue;
+      }
+      if (a.phase === 'reviewing') {
+        if (!a.head_sha || !a.base_sha) throw new Error('Missing SHA');
+        const prompt = `Review commit ${a.head_sha} against ${a.base_sha}. Checks passed. End with a fenced json block containing {"verdict":"APPROVE"|"CHANGES","findings":[{"severity","file","line","text"}]}. Do not change files.`;
+        let answer = await this.turn(a, 'reviewer', `review-${a.head_sha}`, prompt); let review = parseReview(answer);
+        if (!review) { answer = await this.turn(a, 'reviewer', `format-${a.head_sha}`, 'Answer in the required fenced JSON format.'); review = parseReview(answer); }
+        await assertCleanHead(a.path, a.head_sha);
+        if (!review) { this.kernel.park(g, 'review_unparseable'); return; }
+        const dir = join(this.config.dataDir, 'logs', a.id, a.head_sha); await mkdir(dir, { recursive: true });
+        const rawPath = join(dir, 'review.md'); await writeFile(rawPath, answer);
+        this.kernel.recordReview(g, { sha: a.head_sha, ...review, rawPath });
+        if (review.verdict === 'APPROVE') {
+          if (!this.kernel.finish(g)) throw new Error('Acceptance evidence incomplete');
+          const sessions = this.db.prepare('SELECT anycode_session_id FROM session WHERE attempt_id = ? AND anycode_session_id IS NOT NULL').all(a.id) as Array<{ anycode_session_id: string }>;
+          for (const session of sessions) try { await this.client.call('close_session', { sessionId: session.anycode_session_id }); } catch (error) { this.kernel.journal('session_close_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
+          return;
+        }
+        if (!this.kernel.rework(g, JSON.stringify(review.findings), this.config.limits.maxRework)) { this.kernel.park(g, 'review_changes'); return; }
+        continue;
+      }
+      return;
+    }
+  }
+}

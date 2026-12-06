@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export type Phase = 'slot_wait' | 'preparing' | 'executing' | 'checking' | 'reviewing' | 'suspended' | 'done' | 'failed';
 export interface Guard { attemptId: string; lease: number; expectedPhase: Phase }
+export type TrustedChecks = Record<string, { commands: Array<{ name: string; cmd: string }>; protectedPaths: string[] }>;
 const allowed: Record<Phase, readonly Phase[]> = {
   slot_wait: ['preparing', 'failed'], preparing: ['executing', 'failed'],
   executing: ['checking', 'suspended', 'failed'], checking: ['reviewing', 'executing', 'failed'],
@@ -15,8 +16,9 @@ const allowed: Record<Phase, readonly Phase[]> = {
 export class Kernel {
   private readonly db: DatabaseSync;
   private readonly clock: Clock;
+  private readonly checks: TrustedChecks;
   readonly handlePrefix: string;
-  constructor(db: DatabaseSync, clock: Clock, instance = 'orc-1') { this.db = db; this.clock = clock; this.handlePrefix = `orc-${createHash('sha256').update(instance).digest('hex').slice(0, 10)}-`; }
+  constructor(db: DatabaseSync, clock: Clock, instance = 'orc-1', checks: TrustedChecks = {}) { this.db = db; this.clock = clock; this.checks = checks; this.handlePrefix = `orc-${createHash('sha256').update(instance).digest('hex').slice(0, 10)}-`; }
 
   referencedSessions(): { ids: Set<string>; handles: Set<string> } {
     const rows = this.db.prepare('SELECT id, anycode_session_id FROM session WHERE state != ?').all('ended') as Array<{ id: string; anycode_session_id: string | null }>;
@@ -88,6 +90,55 @@ export class Kernel {
       if (row.head_sha !== review.sha) throw new Error('Review SHA mismatch');
       this.db.prepare('INSERT INTO review (id, attempt_id, sha, verdict, findings_json, raw_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(randomUUID(), guard.attemptId, review.sha, review.verdict, JSON.stringify(review.findings), review.rawPath, this.clock.now());
+    });
+  }
+
+  finish(guard: Guard): boolean {
+    return transaction(this.db, () => {
+      if (!this.guarded(guard) || guard.expectedPhase !== 'reviewing') return false;
+      const a = this.db.prepare('SELECT a.task_id, a.base_sha, a.head_sha, t.checks_profile FROM attempt a JOIN task t ON t.id = a.task_id WHERE a.id = ?').get(guard.attemptId) as { task_id: string; base_sha: string | null; head_sha: string | null; checks_profile: string };
+      const profile = this.checks[a.checks_profile];
+      if (!profile || !a.base_sha || !a.head_sha || a.base_sha === a.head_sha) return false;
+      const review = this.db.prepare('SELECT verdict FROM review WHERE attempt_id = ? AND sha = ? ORDER BY rowid DESC LIMIT 1').get(guard.attemptId, a.head_sha) as { verdict: string } | undefined;
+      if (review?.verdict !== 'APPROVE') return false;
+      const expected = [...profile.commands, { name: '@protected', cmd: JSON.stringify(profile.protectedPaths) }];
+      for (const check of expected) {
+        const row = this.db.prepare('SELECT state, exit_code, cmd FROM check_run WHERE attempt_id = ? AND sha = ? AND name = ? ORDER BY rowid DESC LIMIT 1').get(guard.attemptId, a.head_sha, check.name) as { state: string; exit_code: number | null; cmd: string } | undefined;
+        if (!row || row.state !== 'passed' || row.exit_code !== 0 || row.cmd !== check.cmd) return false;
+      }
+      const now = this.clock.now();
+      this.db.prepare("UPDATE attempt SET phase = 'done', phase_since = ?, ended_at = ?, end_reason = 'approved' WHERE id = ?").run(now, now, guard.attemptId);
+      this.db.prepare("UPDATE task SET state = 'ready', updated_at = ? WHERE id = ?").run(now, a.task_id);
+      this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId);
+      this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'accepted', ?)").run(now, a.task_id, guard.attemptId, JSON.stringify({ sha: a.head_sha }));
+      return true;
+    });
+  }
+
+  park(guard: Guard, reason: string): void {
+    transaction(this.db, () => {
+      if (!this.guarded(guard)) throw new Error('Stale park guard');
+      const a = this.db.prepare('SELECT task_id FROM attempt WHERE id = ?').get(guard.attemptId) as { task_id: string };
+      const now = this.clock.now();
+      this.db.prepare("UPDATE attempt SET phase = 'failed', phase_since = ?, ended_at = ?, end_reason = ? WHERE id = ?").run(now, now, reason, guard.attemptId);
+      this.db.prepare("UPDATE task SET state = 'parked', updated_at = ? WHERE id = ?").run(now, a.task_id);
+      this.db.prepare('UPDATE slot SET attempt_id = NULL WHERE attempt_id = ?').run(guard.attemptId);
+      this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'parked', ?)").run(now, a.task_id, guard.attemptId, JSON.stringify({ reason }));
+    });
+  }
+
+  rework(guard: Guard, signature: string, maximum: number): boolean {
+    return transaction(this.db, () => {
+      if (!this.guarded(guard) || !['checking', 'reviewing'].includes(guard.expectedPhase)) throw new Error('Stale rework guard');
+      const a = this.db.prepare('SELECT task_id FROM attempt WHERE id = ?').get(guard.attemptId) as { task_id: string };
+      const t = this.db.prepare('SELECT rework_used FROM task WHERE id = ?').get(a.task_id) as { rework_used: number };
+      const prior = this.db.prepare("SELECT data_json FROM event WHERE attempt_id = ? AND type = 'rework' ORDER BY id DESC LIMIT 1").get(guard.attemptId) as { data_json: string } | undefined;
+      if (t.rework_used >= maximum || (prior && (JSON.parse(prior.data_json) as { signature: string }).signature === signature)) return false;
+      const now = this.clock.now();
+      this.db.prepare('UPDATE task SET rework_used = rework_used + 1, updated_at = ? WHERE id = ?').run(now, a.task_id);
+      this.db.prepare("UPDATE attempt SET phase = 'executing', phase_since = ? WHERE id = ?").run(now, guard.attemptId);
+      this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'rework', ?)").run(now, a.task_id, guard.attemptId, JSON.stringify({ signature }));
+      return true;
     });
   }
 
