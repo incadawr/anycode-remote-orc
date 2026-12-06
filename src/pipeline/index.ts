@@ -80,11 +80,18 @@ export class Pipeline {
       try { result = await this.client.call<TurnResult>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1000 }); }
       catch (error) {
         if (!String(error).includes('Message unavailable')) throw error;
+        result = { status: 'unknown' };
+      }
+      if (result.status === 'unknown') {
         await this.client.call('get_session_status', { sessionId: remote });
+        let delivery: { state?: string } | undefined;
+        try { delivery = await this.client.call<{ state?: string }>('get_message_status', { messageId: message }); }
+        catch (error) { if (!String(error).includes('Message unavailable')) throw error; }
         const latest = await this.client.call<{ latestResult?: TurnResult['latestResult'] }>('get_session_result', { sessionId: remote });
         const correlated = latest.latestResult?.source === 'live_turn' && (latest.latestResult.requestId === message || latest.latestResult.deliveredMessageIds?.includes(message));
-        if (!correlated) throw new Error('Message delivery remains unknown');
-        result = { status: 'done', latestResult: latest.latestResult };
+        if (correlated) result = { status: 'done', latestResult: latest.latestResult };
+        else if (delivery?.state === 'rejected') result = { status: 'rejected' };
+        else throw new Error('Message delivery remains unknown');
       }
       if (result.status === 'pending') {
         const next = await progressFingerprint(a.path);

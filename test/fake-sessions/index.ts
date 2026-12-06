@@ -48,6 +48,7 @@ export class FakeSessions {
   }
   async rotate(): Promise<void> { this.token = randomUUID(); await this.publish(); }
   async restart(): Promise<void> { await this.close(); this.token = randomUUID(); await this.start(); }
+  makeResultUnknown(messageId: string): void { const message = this.messages.get(messageId); if (!message) throw new Error('Message unavailable'); message.state = 'unknown'; }
   async close(): Promise<void> { if (this.http) await new Promise<void>((resolve, reject) => this.http!.close(e => e ? reject(e) : resolve())); }
   private async call(name: string, args: Record<string, unknown>): Promise<unknown> {
     const id = String(args.sessionId ?? '');
@@ -70,7 +71,7 @@ export class FakeSessions {
         const msg: Message = { messageId, sessionId: id, state: 'pending' }; this.messages.set(messageId, msg);
         session.running = true;
         void this.script(session, String(args.payload)).then(answer => {
-          if (answer !== undefined) { msg.state = 'done'; msg.result = { publicAnswer: answer, terminalReason: 'completed' }; session.latestResult = msg.result; session.running = false; }
+          if (answer !== undefined) { msg.state = 'done'; msg.result = { publicAnswer: answer, terminalReason: 'completed', source: 'live_turn', requestId: messageId, deliveredMessageIds: [messageId] }; session.latestResult = msg.result; session.running = false; }
         }).catch(error => { msg.state = 'done'; msg.result = { publicAnswer: String(error), terminalReason: 'failed' }; session.latestResult = msg.result; session.running = false; });
         return { state: 'acknowledged', envelope: { messageId } };
       }
@@ -78,7 +79,7 @@ export class FakeSessions {
       case 'wait_for_result': {
         const msg = this.messages.get(String(args.messageId ?? this.correlations.get(String(args.correlationId))));
         if (!msg || msg.sessionId !== id) throw new Error('Message unavailable');
-        return msg.state === 'done' ? { status: 'done', sessionId: id, messageId: msg.messageId, latestResult: msg.result } : { status: msg.state === 'rejected' ? 'rejected' : 'pending', sessionId: id, messageId: msg.messageId };
+        return msg.state === 'done' ? { status: 'done', sessionId: id, messageId: msg.messageId, latestResult: msg.result } : { status: msg.state === 'rejected' ? 'rejected' : msg.state === 'unknown' ? 'unknown' : 'pending', sessionId: id, messageId: msg.messageId };
       }
       case 'get_session_status': return session ?? {};
       case 'get_session_result': return { latestResult: session?.latestResult };

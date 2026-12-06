@@ -187,7 +187,9 @@ it('reconciles an in-flight turn after reopening the database without resending'
     const executing = { ...start, expectedPhase: 'executing' as const }; const remote = await ensureSession(kernel, client, executing, 'executor', config.roles.executor, path!);
     const local = kernel.sessionIntent(executing, 'executor', 'core').id;
     const prompt = 'Work only in this directory. Do not modify protected paths: []. Commit the work with a clear message.\n\nA\n\nwork';
-    await sendStep(kernel, client, executing, local, remote, 'execute-0', prompt, 'next_turn'); db.close();
+    const message = await sendStep(kernel, client, executing, local, remote, 'execute-0', prompt, 'next_turn');
+    for (;;) { const result = await client.call<{ status: string }>('wait_for_result', { sessionId: remote, messageId: message, timeoutMs: 1 }); if (result.status === 'done') break; await systemClock.sleep(10); }
+    fake.makeResultUnknown(message); db.close();
     db = openDb(join(root, 'state.db')); kernel = new Kernel(db, systemClock, config.instance, config.checks);
     await new Pipeline(db, kernel, client, slots, config, systemClock).run(start.attemptId);
     expect(db.prepare('SELECT state FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready' });
