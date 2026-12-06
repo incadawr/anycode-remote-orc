@@ -44,7 +44,7 @@ it('ends the real queue at the injected deadline, wraps up and writes a report',
     await fake.start(); for (const id of ['a', 'b']) kernel.importTask({ id, title: id, body: 'work', priority: id === 'a' ? 1 : 0, deps: [], checksProfile: 'default' });
     await runQueue(db, kernel, client, slots, config, clock, 5000);
     expect(db.prepare('SELECT state FROM task WHERE id = ?').get('b')).toMatchObject({ state: 'queued' });
-    expect(db.prepare("SELECT count(*) AS n FROM message_intent WHERE step = 'window-wrap'").get()).toMatchObject({ n: 1 });
+    expect(db.prepare("SELECT count(*) AS n FROM message_intent WHERE step LIKE 'window-wrap-%'").get()).toMatchObject({ n: 1 });
     expect(await readFile(join(config.dataDir, 'report.md'), 'utf8')).toContain('# Orchestrator report');
   } finally { await client.close().catch(() => {}); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 }, 20_000);

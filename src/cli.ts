@@ -5,18 +5,19 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { loadConfig } from './config.js';
 import { openDb } from './kernel/db.js';
-import { Kernel, type Phase } from './kernel/index.js';
+import { Kernel } from './kernel/index.js';
 import { systemClock } from './util/clock.js';
 import { Slots } from './slots/index.js';
 import { SessionsClient } from './anycode/client.js';
 import { Doctor, inspectSetup } from './doctor/index.js';
-import { report } from './report/index.js';
+import { report, writeReport } from './report/index.js';
 import { dashboard } from './web/index.js';
 import { runQueue } from './runner/index.js';
 
 const taskSchema = z.object({ id: z.string(), title: z.string(), priority: z.number().int().default(0), deps: z.array(z.string()).default([]), checks: z.string().default('default') });
 async function main() {
   const [command, arg, ...options] = process.argv.slice(2);
+  if (!command || command === '--help' || command === '-h' || command === 'help') { console.log('Usage: orc init-slots|server-projects|import|run|status|report|requeue|park|cancel|doctor'); return; }
   const config = loadConfig(); await mkdir(config.dataDir, { recursive: true });
   const db = openDb(join(config.dataDir, 'orc.db')); const kernel = new Kernel(db, systemClock, config.instance, config.checks);
   const slots = new Slots({ repoPath: config.repo.path, slotsDir: config.slots.dir, count: config.slots.count, baseBranch: config.repo.baseBranch, branchPrefix: config.repo.branchPrefix, keepPaths: config.slots.keepPaths });
@@ -35,16 +36,13 @@ async function main() {
         kernel.importTask({ id: task.id, title: task.title, priority: task.priority, deps: task.deps, checksProfile: task.checks, body: match[2]! }); console.log(`Imported ${task.id}`);
       }
     } else if (command === 'status') console.log(JSON.stringify(db.prepare('SELECT state, COUNT(*) AS count FROM task GROUP BY state').all(), null, 2));
-    else if (command === 'report') { if (arg && (arg !== '--run' || !options[0])) throw new Error('Usage: orc report [--run id]'); console.log(report(db, arg === '--run' ? options[0] : undefined)); }
+    else if (command === 'report') { if (arg && (arg !== '--run' || !options[0])) throw new Error('Usage: orc report [--run id]'); const runId = arg === '--run' ? options[0] : undefined; await writeReport(db, config.dataDir, runId); console.log(report(db, runId)); }
     else if (command === 'requeue' || command === 'park' || command === 'cancel') {
       if (!arg) throw new Error(`${command} requires a task id`);
-      const sessions = db.prepare('SELECT s.id, s.anycode_session_id, a.id AS attempt_id, a.lease, a.phase FROM session s JOIN attempt a ON a.id = s.attempt_id WHERE a.task_id = ? AND a.ended_at IS NULL AND s.anycode_session_id IS NOT NULL').all(arg) as Array<{ id: string; anycode_session_id: string; attempt_id: string; lease: number; phase: Phase }>;
-      if (command !== 'requeue') for (const session of sessions) {
-        await client.call('cancel_turn', { sessionId: session.anycode_session_id });
-        try { await client.call('close_session', { sessionId: session.anycode_session_id }); kernel.sessionState({ attemptId: session.attempt_id, lease: session.lease, expectedPhase: session.phase }, session.id, 'ended'); }
-        catch (error) { kernel.journal('session_close_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
-      }
-      kernel.ownerAction(arg, command); console.log(`${arg}: ${command}`);
+      const sessions = command === 'requeue' ? [] : db.prepare('SELECT s.anycode_session_id FROM session s JOIN attempt a ON a.id = s.attempt_id WHERE a.task_id = ? AND a.ended_at IS NULL AND s.anycode_session_id IS NOT NULL').all(arg) as Array<{ anycode_session_id: string }>;
+      kernel.ownerAction(arg, command);
+      for (const session of sessions) try { await client.call('cancel_turn', { sessionId: session.anycode_session_id }); } catch (error) { kernel.journal('session_cancel_failed', { sessionId: session.anycode_session_id, error: String(error) }); }
+      console.log(`${arg}: ${command}`);
     } else if (command === 'doctor') {
       const issues = await inspectSetup(config, slots, client); const health = await new Doctor(db, systemClock, config).probeAll();
       console.log(JSON.stringify({ slots: slots.paths(), issues, providers: health }, null, 2));
