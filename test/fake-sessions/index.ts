@@ -16,6 +16,7 @@ export class FakeSessions {
   private sessions = new Map<string, Session>();
   private messages = new Map<string, Message>();
   private keys = new Map<string, string>();
+  private correlations = new Map<string, string>();
   readonly deliveries: string[] = [];
   readonly approvals: Record<string, unknown>[] = [];
   readonly discovery: string;
@@ -64,6 +65,7 @@ export class FakeSessions {
         const old = this.keys.get(key);
         if (old) return { state: 'acknowledged', envelope: { messageId: old } };
         const messageId = randomUUID(); this.keys.set(key, messageId); this.deliveries.push(key);
+        if (typeof args.correlationId === 'string') this.correlations.set(args.correlationId, messageId);
         const msg: Message = { messageId, sessionId: id, state: 'pending' }; this.messages.set(messageId, msg);
         session.running = true;
         void this.script(session, String(args.payload)).then(answer => {
@@ -73,8 +75,9 @@ export class FakeSessions {
       }
       case 'get_message_status': return this.messages.get(String(args.messageId)) ?? { state: 'unknown' };
       case 'wait_for_result': {
-        const msg = this.messages.get(String(args.messageId));
-        return msg?.state === 'done' ? { status: 'done', sessionId: id, messageId: msg.messageId, latestResult: msg.result } : { status: 'pending' };
+        const msg = this.messages.get(String(args.messageId ?? this.correlations.get(String(args.correlationId))));
+        if (!msg || msg.sessionId !== id) throw new Error('Message unavailable');
+        return msg.state === 'done' ? { status: 'done', sessionId: id, messageId: msg.messageId, latestResult: msg.result } : { status: 'pending', sessionId: id, messageId: msg.messageId };
       }
       case 'get_session_status': return session ?? {};
       case 'get_session_result': return { latestResult: session?.latestResult };

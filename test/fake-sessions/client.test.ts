@@ -43,6 +43,11 @@ it('reconciles an existing session by deterministic handle after a lost response
     const first = await sendStep(kernel, client, guard, intent.id, created.sessionId, 'execute', 'work', 'next_turn');
     expect(await sendStep(kernel, client, guard, intent.id, created.sessionId, 'execute', 'work', 'next_turn')).toBe(first);
     expect(fake.deliveries).toHaveLength(1);
+    const pending = kernel.messageIntent(guard, intent.id, 'rework', 'fix', 'next_turn');
+    kernel.markMessage(guard, pending.key, 'prepared', 'sending');
+    const delivered = await client.call<{ envelope: { messageId: string } }>('send_message', { sessionId: created.sessionId, payload: 'fix', mode: 'next_turn', correlationId: pending.key, idempotencyKey: pending.key });
+    expect(await sendStep(kernel, client, guard, intent.id, created.sessionId, 'rework', 'fix', 'next_turn')).toBe(delivered.envelope.messageId);
+    expect(fake.deliveries).toHaveLength(2);
     expect((await client.call<{sessions: unknown[]}>('list_sessions')).sessions).toHaveLength(1);
   } finally { db.close(); await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
 });

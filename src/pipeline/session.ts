@@ -29,7 +29,13 @@ export async function ensureSession(kernel: Kernel, client: SessionsClient, guar
 export async function sendStep(kernel: Kernel, client: SessionsClient, guard: Guard, localSessionId: string, remoteSessionId: string, step: string, payload: string, mode: 'next_turn' | 'steer'): Promise<string> {
   const intent = kernel.messageIntent(guard, localSessionId, step, payload, mode);
   if (intent.state === 'delivered' && intent.messageId) return intent.messageId;
-  if (intent.state !== 'prepared') throw new Error('Message delivery is unknown; reconcile before sending');
+  if (intent.state === 'sending') {
+    const result = await client.call<{ messageId?: string }>('wait_for_result', { sessionId: remoteSessionId, correlationId: intent.key, timeoutMs: 1 });
+    if (!result.messageId) throw new Error('Message delivery remains unknown');
+    kernel.markMessage(guard, intent.key, 'sending', 'delivered', result.messageId);
+    return result.messageId;
+  }
+  if (intent.state !== 'prepared') throw new Error('Invalid message intent state');
   kernel.markMessage(guard, intent.key, 'prepared', 'sending');
   const result = await client.call<{ state: string; envelope?: { messageId?: string } }>('send_message', {
     sessionId: remoteSessionId, payload, mode, idempotencyKey: intent.key, correlationId: intent.key,
