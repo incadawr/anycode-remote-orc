@@ -38,6 +38,7 @@ it('rejects nested slots and refuses to prepare a directory within the main chec
     git('init', '-b', 'main'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid'); await writeFile(join(repo, 'seed'), 'seed'); git('add', '.'); git('commit', '-m', 'seed');
     const nested = new Slots({ repoPath: repo, slotsDir: join(repo, 'slots'), count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] });
     await expect(nested.init()).rejects.toThrow();
+    const dotted = new Slots({ repoPath: repo, slotsDir: join(repo, '..hidden'), count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); await expect(dotted.init()).rejects.toThrow();
     const slots = new Slots({ repoPath: repo, slotsDir: repo, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] });
     await mkdir(join(repo, 'slot-1')); await expect(slots.prepare(join(repo, 'slot-1'), 't', 1)).rejects.toThrow();
     expect(await readFile(join(repo, 'seed'), 'utf8')).toBe('seed');
