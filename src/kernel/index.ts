@@ -87,15 +87,23 @@ export class Kernel {
     return !!row && row.attempt_lease === guard.lease && row.task_lease === guard.lease && row.phase === guard.expectedPhase;
   }
 
-  sessionIntent(guard: Guard, role: 'executor' | 'reviewer', engine: string, model?: string): { id: string; handle: string; anycodeSessionId: string | null } {
+  sessionIntent(guard: Guard, role: 'executor' | 'reviewer', engine: string, model?: string): { id: string; handle: string; anycodeSessionId: string | null; state: string } {
     return transaction(this.db, () => {
       if (!this.guarded(guard)) throw new Error('Stale session guard');
       const id = createHash('sha256').update(`${guard.attemptId}\0${guard.lease}\0${role}`).digest('hex').slice(0, 40);
       const handle = `orc-${id}`;
-      this.db.prepare("INSERT OR IGNORE INTO session (id, attempt_id, role, engine, model, state, created_at) VALUES (?, ?, ?, ?, ?, 'creating', ?)")
+      this.db.prepare("INSERT OR IGNORE INTO session (id, attempt_id, role, engine, model, state, created_at) VALUES (?, ?, ?, ?, ?, 'prepared', ?)")
         .run(id, guard.attemptId, role, engine, model ?? null, this.clock.now());
-      const row = this.db.prepare('SELECT anycode_session_id FROM session WHERE id = ?').get(id) as { anycode_session_id: string | null };
-      return { id, handle, anycodeSessionId: row.anycode_session_id };
+      const row = this.db.prepare('SELECT anycode_session_id, state FROM session WHERE id = ?').get(id) as { anycode_session_id: string | null; state: string };
+      return { id, handle, anycodeSessionId: row.anycode_session_id, state: row.state };
+    });
+  }
+
+  markCreating(guard: Guard, id: string): void {
+    transaction(this.db, () => {
+      if (!this.guarded(guard)) throw new Error('Stale session guard');
+      const result = this.db.prepare("UPDATE session SET state = 'creating' WHERE id = ? AND attempt_id = ? AND state = 'prepared'").run(id, guard.attemptId);
+      if (result.changes !== 1) throw new Error('Session creation already in progress');
     });
   }
 

@@ -13,6 +13,8 @@ export async function ensureSession(kernel: Kernel, client: SessionsClient, guar
   };
   let sessionId = await find();
   if (!sessionId) {
+    if (intent.state !== 'prepared') throw new Error('Session creation remains unknown; refusing duplicate creation');
+    kernel.markCreating(guard, intent.id);
     try {
       const created = await client.call<{ sessionId: string }>('create_session', { workspace, ...role, handle: intent.handle });
       sessionId = created.sessionId;

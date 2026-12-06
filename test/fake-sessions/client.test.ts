@@ -37,6 +37,7 @@ it('reconciles an existing session by deterministic handle after a lost response
     const kernel = new Kernel(db, { now: () => 1, sleep: async () => {} });
     const guard = { attemptId: 'a', lease: 1, expectedPhase: 'executing' as const };
     const intent = kernel.sessionIntent(guard, 'executor', 'core');
+    kernel.markCreating(guard, intent.id);
     await fake.start();
     const created = await client.call<{sessionId: string}>('create_session', { workspace: '/slot', handle: intent.handle });
     expect(await ensureSession(kernel, client, guard, 'executor', { engine: 'core' }, '/slot')).toBe(created.sessionId);
