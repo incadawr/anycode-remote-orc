@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Clock } from '../util/clock.js';
 import { transaction } from './db.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export type Phase = 'slot_wait' | 'preparing' | 'executing' | 'checking' | 'reviewing' | 'suspended' | 'done' | 'failed';
 export interface Guard { attemptId: string; lease: number; expectedPhase: Phase }
@@ -16,6 +16,71 @@ export class Kernel {
   private readonly db: DatabaseSync;
   private readonly clock: Clock;
   constructor(db: DatabaseSync, clock: Clock) { this.db = db; this.clock = clock; }
+
+  importTask(task: { id: string; title: string; body: string; priority: number; deps: string[]; checksProfile: string }): void {
+    if (!/^[A-Za-z0-9._-]+$/.test(task.id) || !task.title || task.deps.includes(task.id)) throw new Error('Invalid task');
+    const now = this.clock.now();
+    this.db.prepare('INSERT INTO task (id, title, body_md, priority, deps, checks_profile, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(task.id, task.title, task.body, task.priority, JSON.stringify(task.deps), task.checksProfile, now, now);
+  }
+
+  registerSlot(id: string, path: string): void {
+    this.db.prepare('INSERT INTO slot (id, path) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET path = excluded.path WHERE slot.attempt_id IS NULL').run(id, path);
+  }
+
+  startAttempt(taskId: string): Guard | undefined {
+    return transaction(this.db, () => {
+      const task = this.db.prepare('SELECT state, lease, deps FROM task WHERE id = ?').get(taskId) as { state: string; lease: number; deps: string } | undefined;
+      if (!task || task.state !== 'queued') return undefined;
+      const deps: unknown = JSON.parse(task.deps);
+      if (!Array.isArray(deps) || deps.some(d => typeof d !== 'string' || (this.db.prepare('SELECT state FROM task WHERE id = ?').get(d) as { state: string } | undefined)?.state !== 'ready')) return undefined;
+      const slot = this.db.prepare('SELECT id FROM slot WHERE attempt_id IS NULL ORDER BY id LIMIT 1').get() as { id: string } | undefined;
+      if (!slot) return undefined;
+      const row = this.db.prepare('SELECT COALESCE(MAX(n), 0) + 1 AS n FROM attempt WHERE task_id = ?').get(taskId) as { n: number };
+      const lease = task.lease + 1; const id = randomUUID(); const now = this.clock.now();
+      this.db.prepare("UPDATE task SET state = 'running', lease = ?, updated_at = ? WHERE id = ?").run(lease, now, taskId);
+      this.db.prepare("INSERT INTO attempt (id, task_id, n, lease, phase, slot, started_at, phase_since) VALUES (?, ?, ?, ?, 'slot_wait', ?, ?, ?)").run(id, taskId, row.n, lease, slot.id, now, now);
+      this.db.prepare('UPDATE slot SET attempt_id = ? WHERE id = ?').run(id, slot.id);
+      this.db.prepare("INSERT INTO event (ts, task_id, attempt_id, source, type, data_json) VALUES (?, ?, ?, 'kernel', 'attempt_started', '{}')").run(now, taskId, id);
+      return { attemptId: id, lease, expectedPhase: 'slot_wait' };
+    });
+  }
+
+  setPrepared(guard: Guard, baseSha: string, branch: string): void {
+    transaction(this.db, () => {
+      if (!this.guarded(guard) || guard.expectedPhase !== 'preparing') throw new Error('Stale preparation guard');
+      this.db.prepare('UPDATE attempt SET base_sha = ?, branch = ? WHERE id = ?').run(baseSha, branch, guard.attemptId);
+    });
+  }
+
+  setHead(guard: Guard, headSha: string): void {
+    transaction(this.db, () => {
+      if (!this.guarded(guard) || guard.expectedPhase !== 'executing') throw new Error('Stale head guard');
+      const row = this.db.prepare('SELECT base_sha FROM attempt WHERE id = ?').get(guard.attemptId) as { base_sha: string | null };
+      if (!row.base_sha || !/^[0-9a-f]{40,64}$/.test(headSha) || headSha === row.base_sha) throw new Error('Invalid head');
+      this.db.prepare('UPDATE attempt SET head_sha = ? WHERE id = ?').run(headSha, guard.attemptId);
+    });
+  }
+
+  recordCheck(guard: Guard, result: { sha: string; name: string; cmd: string; exitCode: number | null; durationMs: number; logPath: string; timedOut: boolean }): void {
+    transaction(this.db, () => {
+      if (!this.guarded(guard) || guard.expectedPhase !== 'checking') throw new Error('Stale check guard');
+      const row = this.db.prepare('SELECT head_sha FROM attempt WHERE id = ?').get(guard.attemptId) as { head_sha: string | null };
+      if (row.head_sha !== result.sha) throw new Error('Check SHA mismatch');
+      this.db.prepare('INSERT INTO check_run (id, attempt_id, sha, name, cmd, exit_code, duration_ms, log_path, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(randomUUID(), guard.attemptId, result.sha, result.name, result.cmd, result.exitCode, result.durationMs, result.logPath, !result.timedOut && result.exitCode === 0 ? 'passed' : 'failed');
+    });
+  }
+
+  recordReview(guard: Guard, review: { sha: string; verdict: 'APPROVE' | 'CHANGES'; findings: unknown[]; rawPath: string }): void {
+    transaction(this.db, () => {
+      if (!this.guarded(guard) || guard.expectedPhase !== 'reviewing') throw new Error('Stale review guard');
+      const row = this.db.prepare('SELECT head_sha FROM attempt WHERE id = ?').get(guard.attemptId) as { head_sha: string | null };
+      if (row.head_sha !== review.sha) throw new Error('Review SHA mismatch');
+      this.db.prepare('INSERT INTO review (id, attempt_id, sha, verdict, findings_json, raw_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(randomUUID(), guard.attemptId, review.sha, review.verdict, JSON.stringify(review.findings), review.rawPath, this.clock.now());
+    });
+  }
 
   private guarded(guard: Guard): boolean {
     const row = this.db.prepare('SELECT a.lease AS attempt_lease, a.phase, t.lease AS task_lease FROM attempt a JOIN task t ON t.id = a.task_id WHERE a.id = ?').get(guard.attemptId) as { attempt_lease: number; task_lease: number; phase: string } | undefined;
