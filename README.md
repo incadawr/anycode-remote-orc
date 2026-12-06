@@ -2,7 +2,7 @@
 
 An unattended task queue for coding agents running on an [AnyCode](https://github.com/incadawr/anycode)
 server. A deterministic kernel takes tasks from a queue and drives each one through
-*execute → checks → review → rework* using AnyCode sessions, accepts a result only when the
+_execute → checks → review → rework_ using AnyCode sessions, accepts a result only when the
 configured checks pass on a commit **and** a reviewer approves that same commit, survives
 restarts and model provider outages, and writes a report you can verify in the morning.
 

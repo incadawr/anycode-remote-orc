@@ -1,7 +1,7 @@
 # anycode-remote-orc — specification v0.2
 
 An unattended task queue for coding agents. A deterministic kernel (no LLM) takes tasks from a
-queue, runs each one through *execute → checks → review → rework* with agent sessions hosted by
+queue, runs each one through _execute → checks → review → rework_ with agent sessions hosted by
 an **AnyCode server**, and decides "done" from command results and a reviewer verdict bound to a
 commit. It survives its own restarts, AnyCode server restarts and model provider outages, and
 writes a report a human can verify in the morning.
@@ -57,17 +57,18 @@ Designed for but not built in v1: §15.
 
 ## 3. Sessions API used
 
-| Tool | Used for |
-|---|---|
-| `create_session {workspace, engine, model?, effort?, handle?, firstMessage?}` | start executor / reviewer in a slot |
-| `send_message {sessionId, payload, mode:'next_turn'\|'steer', idempotencyKey}` | rework, nudge, "continue" after outage |
-| `wait_for_result {sessionId, messageId, timeoutMs ≤ 120000}` | long-poll a turn; `pending` → call again |
-| `get_session_status`, `get_session_result`, `get_message_status` | reconciliation after restarts |
-| `list_pending_approvals`, `answer_approval` | the approver (§8) |
-| `cancel_turn`, `close_session` | watchdog, cleanup |
-| `list_agent_projects` | doctor: verify every slot is enabled on the server |
+| Tool                                                                           | Used for                                           |
+| ------------------------------------------------------------------------------ | -------------------------------------------------- |
+| `create_session {workspace, engine, model?, effort?, handle?, firstMessage?}`  | start executor / reviewer in a slot                |
+| `send_message {sessionId, payload, mode:'next_turn'\|'steer', idempotencyKey}` | rework, nudge, "continue" after outage             |
+| `wait_for_result {sessionId, messageId, timeoutMs ≤ 120000}`                   | long-poll a turn; `pending` → call again           |
+| `get_session_status`, `get_session_result`, `get_message_status`               | reconciliation after restarts                      |
+| `list_pending_approvals`, `answer_approval`                                    | the approver (§8)                                  |
+| `cancel_turn`, `close_session`                                                 | watchdog, cleanup                                  |
+| `list_agent_projects`                                                          | doctor: verify every slot is enabled on the server |
 
 Rules:
+
 - Every `send_message` and every `create_session` with `firstMessage` carries an idempotency key
   derived from `(attempt id, lease, step)`; a retry after a lost response cannot deliver twice.
 - `wait_for_result` is called with `timeoutMs` below the client's request timeout and looped.
@@ -98,6 +99,7 @@ Task: `queued → running → ready | parked | blocked | cancelled`.
 `ready` = approved branch waiting for a human merge. The orchestrator never merges.
 
 Attempt phases:
+
 ```
 slot_wait → preparing → executing → checking → reviewing → done
                            │            │           └─ CHANGES → rework (same executor session)
@@ -105,7 +107,8 @@ slot_wait → preparing → executing → checking → reviewing → done
                            ├─ suspended   (provider down; no retry consumed)
                            └─ failed(reason) → kernel: retry as infra (≤ maxInfraRetries) or park
 ```
-- **Rework** sends findings and failing check output to the *same* executor session
+
+- **Rework** sends findings and failing check output to the _same_ executor session
   (`send_message next_turn`), so its context is kept. After `maxRework` (default 2) the task is
   parked. The **same failure signature** twice in a row (check name + first failing line) parks early.
 - **Single transition owner.** Only `src/kernel` changes task/attempt/session state, in one SQL
@@ -121,7 +124,7 @@ slot_wait → preparing → executing → checking → reviewing → done
    executor prompt (task body, contract below). Loop `wait_for_result`.
 3. **Collect.** After the turn: if the tree is dirty, one follow-up "commit your work" turn; still
    dirty or no new commit → attempt fails with `no_commit`. `head_sha` = branch tip.
-4. **Checks.** Run the checks profile from the *trusted orchestrator config* (never from the repo)
+4. **Checks.** Run the checks profile from the _trusted orchestrator config_ (never from the repo)
    in the slot at `head_sha` with a clean tree, each with timeout and log file. Then diff
    `protectedPaths` between `base_sha` and `head_sha`: any change fails the attempt.
 5. **Review.** `create_session` (reviewer role, different model if configured) in the same slot with
@@ -137,6 +140,7 @@ touch protected paths; finish the turn with a short summary. Prompts are templat
 (overridable from config) so users adapt them to their domain.
 
 **Reconciliation** (on start and after an AnyCode reconnect), per non-terminal attempt:
+
 - `get_session_status`: running → keep waiting; idle with a result for our last message → continue
   the pipeline from that result; idle without it → `get_message_status`: delivered/unknown →
   `get_session_result` and decide; never delivered → re-send with the same idempotency key.
@@ -214,25 +218,29 @@ orc doctor                  check config, git, slots, server discovery, server p
   "anycode": { "discoveryFile": "~/.local/share/anycode-server/communication.json" },
   "roles": {
     "executor": { "engine": "core", "model": "executor-model", "provider": "main" },
-    "reviewer": { "engine": "core", "model": "reviewer-model", "provider": "main" }
+    "reviewer": { "engine": "core", "model": "reviewer-model", "provider": "main" },
   },
   "providers": [{ "id": "main", "probe": { "url": "https://llm.example/v1/models", "authEnv": "MAIN_API_KEY" } }],
   "approvals": [
     { "match": { "role": "reviewer", "tool": "^(Read|Grep|Glob|LS)$" }, "decision": "allow" },
-    { "match": { "role": "executor" }, "decision": "allow" }
+    { "match": { "role": "executor" }, "decision": "allow" },
   ],
-  "checks": { "default": { "commands": [{ "name": "test", "cmd": "npm test", "timeoutMin": 20 }], "protectedPaths": [] } },
+  "checks": {
+    "default": { "commands": [{ "name": "test", "cmd": "npm test", "timeoutMin": 20 }], "protectedPaths": [] },
+  },
   "limits": { "maxRework": 2, "maxInfraRetries": 1, "turnSoftMin": 30, "turnHardMin": 60 },
   "run": { "until": "07:30", "maxParallel": 3, "graceMin": 10 },
-  "web": { "port": 8080 }
+  "web": { "port": 8080 },
 }
 ```
+
 Secrets come from the environment, never from files in Git.
 
 ## 15. Acceptance
 
 Against an in-process **fake Sessions API** (MCP server with scripted agents that edit files and
 commit) in CI:
+
 1. Happy path: 3 independent tasks → `ready`, checks + APPROVE bound to head SHA.
 2. CHANGES → rework in the same session → APPROVE.
 3. Failing check twice with the same signature → parked; independent task still completes.

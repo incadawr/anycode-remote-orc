@@ -9,9 +9,7 @@
   "slots": {
     "dir": "/srv/orc-slots",
     "count": 3,
-    "keepPaths": [
-      "node_modules"
-    ]
+    "keepPaths": ["node_modules"]
   },
   "anycode": {
     "discoveryFile": "/home/me/.local/share/anycode-server/communication.json"

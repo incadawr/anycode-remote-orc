@@ -1,8 +1,8 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from "node:sqlite";
 
 export function openDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+  db.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS task (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, body_md TEXT NOT NULL,
@@ -60,14 +60,20 @@ export function openDb(path: string): DatabaseSync {
     );
     CREATE TABLE IF NOT EXISTS usage_record (message_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, tokens INTEGER NOT NULL, usd REAL NOT NULL);
   `);
-  const columns = db.prepare('PRAGMA table_info(attempt)').all() as Array<{ name: string }>;
-  if (!columns.some(column => column.name === 'run_id')) db.exec('ALTER TABLE attempt ADD COLUMN run_id TEXT');
-  if (!columns.some(column => column.name === 'start_sha')) db.exec('ALTER TABLE attempt ADD COLUMN start_sha TEXT');
+  const columns = db.prepare("PRAGMA table_info(attempt)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "run_id")) db.exec("ALTER TABLE attempt ADD COLUMN run_id TEXT");
+  if (!columns.some((column) => column.name === "start_sha")) db.exec("ALTER TABLE attempt ADD COLUMN start_sha TEXT");
   return db;
 }
 
 export function transaction<T>(db: DatabaseSync, f: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
-  try { const result = f(); db.exec('COMMIT'); return result; }
-  catch (error) { db.exec('ROLLBACK'); throw error; }
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = f();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
