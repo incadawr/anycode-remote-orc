@@ -133,6 +133,8 @@ export class Pipeline {
     const guard = this.guard(a);
     const config = this.config.roles[role];
     const originalStep = step;
+    const completed = this.kernel.completedStep(guard, originalStep, prompt);
+    if (completed !== undefined) return completed;
     const health = this.db.prepare("SELECT state FROM provider WHERE id = ?").get(config.provider) as
       { state: string } | undefined;
     if (health?.state === "down") {
@@ -321,11 +323,13 @@ export class Pipeline {
         }
         throw new TurnFailure(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? "unknown"}`);
       }
+      const answer = result.latestResult.publicAnswer ?? "";
+      this.kernel.completeStep(guard, originalStep, messageStep, answer);
       this.kernel.sessionState(guard, local, "idle");
       const usage = result.latestResult?.usage;
       if (usage && (typeof usage.totalTokens === "number" || typeof usage.usd === "number"))
         this.kernel.recordUsage(guard, message, usage.totalTokens ?? 0, usage.usd ?? 0);
-      return result.latestResult.publicAnswer ?? "";
+      return answer;
     }
   }
   async run(id: string): Promise<void> {

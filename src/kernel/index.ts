@@ -547,6 +547,32 @@ export class Kernel {
     });
   }
 
+  completedStep(guard: Guard, step: string, payload: string): string | undefined {
+    return this.guardedTransaction(guard, () => {
+      const row = this.db
+        .prepare(
+          "SELECT payload, mode, state, public_answer FROM message_intent WHERE attempt_id = ? AND lease = ? AND step = ?",
+        )
+        .get(guard.attemptId, guard.lease, step) as
+        { payload: string; mode: string; state: string; public_answer: string | null } | undefined;
+      if (!row || row.state !== "completed") return undefined;
+      if (row.payload !== payload || row.mode !== "next_turn" || row.public_answer === null)
+        throw new Error("Completed message step mismatch");
+      return row.public_answer;
+    });
+  }
+  completeStep(guard: Guard, originalStep: string, actualStep: string, answer: string): void {
+    this.guardedTransaction(guard, () => {
+      const update = this.db.prepare(
+        "UPDATE message_intent SET state = 'completed', public_answer = ? WHERE attempt_id = ? AND lease = ? AND step = ? AND mode = 'next_turn' AND state IN ('delivered', 'completed')",
+      );
+      for (const step of new Set([originalStep, actualStep])) {
+        if (update.run(answer, guard.attemptId, guard.lease, step).changes !== 1)
+          throw new Error("Cannot complete message step");
+      }
+    });
+  }
+
   markMessage(
     guard: Guard,
     key: string,

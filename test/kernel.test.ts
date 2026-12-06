@@ -80,3 +80,30 @@ describe("kernel transition fencing", () => {
     db.close();
   });
 });
+
+it("stores completed answers under the attempt fence, including empty answers", () => {
+  const db = openDb(":memory:");
+  const kernel = new Kernel(db, { now: () => 1, sleep: async () => {} });
+  try {
+    db.prepare(
+      "INSERT INTO task (id, title, body_md, lease, state, created_at, updated_at) VALUES ('t','T','',1,'running',0,0)",
+    ).run();
+    db.prepare(
+      "INSERT INTO attempt (id, task_id, n, lease, phase, started_at, phase_since) VALUES ('a','t',1,1,'executing',0,0)",
+    ).run();
+    const guard = { attemptId: "a", lease: 1, expectedPhase: "executing" as const };
+    const session = kernel.sessionIntent(guard, "executor", "core");
+    kernel.bindSession(guard, session.id, "remote");
+    const intent = kernel.messageIntent(guard, session.id, "execute", "work", "next_turn");
+    kernel.markMessage(guard, intent.key, "prepared", "sending");
+    kernel.markMessage(guard, intent.key, "sending", "delivered", "message");
+    expect(() => kernel.completeStep({ ...guard, lease: 2 }, "execute", "execute", "bad")).toThrow(
+      "Stale transition guard",
+    );
+    kernel.completeStep(guard, "execute", "execute", "");
+    expect(kernel.completedStep(guard, "execute", "work")).toBe("");
+    expect(() => kernel.completedStep(guard, "execute", "different")).toThrow("mismatch");
+  } finally {
+    db.close();
+  }
+});

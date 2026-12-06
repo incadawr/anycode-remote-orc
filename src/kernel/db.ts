@@ -56,13 +56,16 @@ export function openDb(path: string): DatabaseSync {
     CREATE TABLE IF NOT EXISTS message_intent (
       key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id), attempt_id TEXT NOT NULL REFERENCES attempt(id),
       lease INTEGER NOT NULL, step TEXT NOT NULL, payload TEXT NOT NULL, mode TEXT NOT NULL,
-      state TEXT NOT NULL, message_id TEXT, created_at INTEGER NOT NULL
+      state TEXT NOT NULL, message_id TEXT, public_answer TEXT, created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS usage_record (message_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, tokens INTEGER NOT NULL, usd REAL NOT NULL);
   `);
   const columns = db.prepare("PRAGMA table_info(attempt)").all() as Array<{ name: string }>;
   if (!columns.some((column) => column.name === "run_id")) db.exec("ALTER TABLE attempt ADD COLUMN run_id TEXT");
   if (!columns.some((column) => column.name === "start_sha")) db.exec("ALTER TABLE attempt ADD COLUMN start_sha TEXT");
+  const messageColumns = db.prepare("PRAGMA table_info(message_intent)").all() as Array<{ name: string }>;
+  if (!messageColumns.some((column) => column.name === "public_answer"))
+    db.exec("ALTER TABLE message_intent ADD COLUMN public_answer TEXT");
   return db;
 }
 

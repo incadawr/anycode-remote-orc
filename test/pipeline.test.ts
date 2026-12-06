@@ -878,3 +878,80 @@ it("parks a human-only approval without spending infrastructure retries", async 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("does not resend a completed execution when the server ledger is lost during its commit step", async () => {
+  const root = await mkdtemp(join(tmpdir(), "orc-completed-step-"));
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+  git(repo, "init", "-b", "main");
+  git(repo, "config", "user.name", "Test");
+  git(repo, "config", "user.email", "test@example.invalid");
+  await writeFile(join(repo, "seed"), "seed");
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "seed");
+  const config = configSchema.parse({
+    repo: { path: repo },
+    slots: { dir: join(root, "slots"), count: 1 },
+    anycode: { discoveryFile: join(root, "discovery") },
+    roles: { executor: { engine: "core", provider: "p" }, reviewer: { engine: "core", provider: "p" } },
+    checks: { default: { commands: [] } },
+    dataDir: join(root, "data"),
+  });
+  const slots = new Slots({
+    repoPath: repo,
+    slotsDir: config.slots.dir,
+    count: 1,
+    baseBranch: "main",
+    branchPrefix: "orc/",
+    keepPaths: [],
+  });
+  const [path] = await slots.init();
+  let executions = 0;
+  let commits = 0;
+  const fake = new FakeSessions(
+    config.anycode.discoveryFile,
+    async (session, prompt) => {
+      if (prompt.startsWith("Review commit")) return '```json\n{"verdict":"APPROVE","findings":[]}\n```';
+      if (prompt === "Commit all your work now.") {
+        if (++commits === 1) return undefined;
+        git(session.workspace, "add", "result");
+        git(session.workspace, "commit", "-m", "Implement");
+        return "committed";
+      }
+      executions++;
+      await writeFile(join(session.workspace, "result"), "work");
+      return "execution completed";
+    },
+    [path!],
+  );
+  const db = openDb(join(root, "state.db"));
+  const kernel = new Kernel(db, systemClock, config.instance, config.checks);
+  const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start();
+    kernel.registerSlot("slot-1", path!);
+    kernel.importTask({ id: "a", title: "A", body: "work", priority: 1, deps: [], checksProfile: "default" });
+    const attempt = kernel.startAttempt("a")!;
+    const first = new Pipeline(db, kernel, client, slots, config, systemClock);
+    const running = first.run(attempt.attemptId).catch(() => {});
+    for (let i = 0; i < 200 && commits === 0; i++) await systemClock.sleep(10);
+    expect(commits).toBe(1);
+    expect(db.prepare("SELECT state, public_answer FROM message_intent WHERE step = 'execute-0'").get()).toMatchObject({
+      state: "completed",
+      public_answer: "execution completed",
+    });
+    first.stop();
+    await running;
+    fake.forgetLedger();
+    await new Pipeline(db, kernel, client, slots, config, systemClock).run(attempt.attemptId);
+    expect(executions).toBe(1);
+    expect(commits).toBe(2);
+    expect(db.prepare("SELECT state FROM task WHERE id = 'a'").get()).toMatchObject({ state: "ready" });
+  } finally {
+    await client.close();
+    await fake.close();
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
