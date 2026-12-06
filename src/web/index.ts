@@ -4,15 +4,15 @@ import type { DatabaseSync } from "node:sqlite";
 import { scrubApprovalEvent } from "../approver/index.js";
 import { report } from "../report/index.js";
 
-function events(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+function events(rows: Array<Record<string, unknown>>, authEnvNames: readonly string[]): Array<Record<string, unknown>> {
   return rows.map((row) =>
     row.type === "approval" && typeof row.data_json === "string"
-      ? { ...row, data_json: scrubApprovalEvent(row.data_json) }
+      ? { ...row, data_json: scrubApprovalEvent(row.data_json, authEnvNames) }
       : row,
   );
 }
 
-export function dashboard(db: DatabaseSync, port: number): Server {
+export function dashboard(db: DatabaseSync, port: number, authEnvNames: readonly string[] = []): Server {
   const server = createServer(async (req, res) => {
     const address = server.address();
     const actualPort = typeof address === "object" && address ? address.port : port;
@@ -34,14 +34,14 @@ export function dashboard(db: DatabaseSync, port: number): Server {
           attempts: db.prepare("SELECT * FROM attempt ORDER BY started_at DESC").all(),
           slots: db.prepare("SELECT * FROM slot").all(),
           providers: db.prepare("SELECT * FROM provider").all(),
-          events: events(db.prepare("SELECT * FROM event ORDER BY id DESC LIMIT 100").all()),
+          events: events(db.prepare("SELECT * FROM event ORDER BY id DESC LIMIT 100").all(), authEnvNames),
         }),
       );
       return;
     }
     if (url.pathname === "/report") {
       res.setHeader("Content-Type", "text/plain; charset=utf-8");
-      res.end(report(db));
+      res.end(report(db, undefined, authEnvNames));
       return;
     }
     if (url.pathname === "/log") {
@@ -81,7 +81,7 @@ export function dashboard(db: DatabaseSync, port: number): Server {
               "SELECT r.* FROM review r JOIN attempt a ON a.id = r.attempt_id WHERE a.task_id = ? ORDER BY r.rowid",
             )
             .all(id),
-          events: events(db.prepare("SELECT * FROM event WHERE task_id = ? ORDER BY id").all(id)),
+          events: events(db.prepare("SELECT * FROM event WHERE task_id = ? ORDER BY id").all(id), authEnvNames),
         }),
       );
       return;

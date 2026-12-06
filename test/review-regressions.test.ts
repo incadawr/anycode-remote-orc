@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { request } from "node:http";
 import { expect, it } from "vitest";
 import { scrubSummary } from "../src/approver/index.js";
+import { configSchema, providerAuthEnvNames } from "../src/config.js";
+import { report } from "../src/report/index.js";
 import { runCheck } from "../src/pipeline/checks.js";
 import { systemClock } from "../src/util/clock.js";
 import { Slots } from "../src/slots/index.js";
@@ -181,5 +183,42 @@ it("tracks hard timeouts per step independently of infrastructure retries", () =
     expect(db.prepare("SELECT infra_retries_used FROM task").get()).toMatchObject({ infra_retries_used: 1 });
   } finally {
     db.close();
+  }
+});
+
+it("redacts secret-named and configured credential variables without hiding ordinary environment values", () => {
+  process.env.ORC_DISPLAY_VALUE = "ordinary-visible-value";
+  process.env.ORC_API_KEY = "sensitive-key-material";
+  process.env.ORC_CREDENTIAL = "configured-private-value";
+  try {
+    const config = configSchema.parse({
+      repo: { path: "/repo" },
+      slots: { dir: "/slots", count: 1 },
+      anycode: { discoveryFile: "/discovery" },
+      roles: { executor: { engine: "core", provider: "p" }, reviewer: { engine: "core", provider: "p" } },
+      providers: [{ id: "p", probe: { url: "http://localhost:1234", authEnv: "ORC_CREDENTIAL" } }],
+      checks: { default: { commands: [] } },
+    });
+    const names = providerAuthEnvNames(config);
+    const text = scrubSummary("ordinary-visible-value sensitive-key-material configured-private-value", names);
+    expect(text).toContain("ordinary-visible-value");
+    expect(text).not.toContain("sensitive-key-material");
+    expect(text).not.toContain("configured-private-value");
+    expect(scrubSummary("true /home/example", [])).toBe("true /home/example");
+    const db = openDb(":memory:");
+    try {
+      db.prepare("INSERT INTO event (ts, source, type, data_json) VALUES (0, 'test', 'approval', ?)").run(
+        JSON.stringify({ decision: "deny", summary: "ordinary-visible-value configured-private-value" }),
+      );
+      const rendered = report(db, undefined, names);
+      expect(rendered).toContain("ordinary-visible-value");
+      expect(rendered).not.toContain("configured-private-value");
+    } finally {
+      db.close();
+    }
+  } finally {
+    delete process.env.ORC_DISPLAY_VALUE;
+    delete process.env.ORC_API_KEY;
+    delete process.env.ORC_CREDENTIAL;
   }
 });

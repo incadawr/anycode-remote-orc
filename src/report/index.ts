@@ -3,13 +3,18 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { scrubApprovalEvent } from "../approver/index.js";
 
-export async function writeReport(db: DatabaseSync, dataDir: string, runId?: string): Promise<string> {
+export async function writeReport(
+  db: DatabaseSync,
+  dataDir: string,
+  runId?: string,
+  authEnvNames: readonly string[] = [],
+): Promise<string> {
   const path = join(dataDir, "report.md");
-  await writeFile(path, report(db, runId));
+  await writeFile(path, report(db, runId, authEnvNames));
   return path;
 }
 
-export function report(db: DatabaseSync, runId?: string): string {
+export function report(db: DatabaseSync, runId?: string, authEnvNames: readonly string[] = []): string {
   const tasks = (
     runId
       ? db
@@ -88,7 +93,7 @@ export function report(db: DatabaseSync, runId?: string): string {
   lines.push(
     "## Denied approvals",
     "",
-    ...(denied.length ? denied.map((d) => `- ${scrubApprovalEvent(d.data_json)}`) : ["None."]),
+    ...(denied.length ? denied.map((d) => `- ${scrubApprovalEvent(d.data_json, authEnvNames)}`) : ["None."]),
     "",
   );
   return lines.join("\n");

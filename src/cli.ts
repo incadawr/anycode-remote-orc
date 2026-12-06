@@ -3,7 +3,7 @@ import { mkdir, readFile, readdir, realpath } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
-import { loadConfig } from "./config.js";
+import { loadConfig, providerAuthEnvNames } from "./config.js";
 import { openDb } from "./kernel/db.js";
 import { Kernel } from "./kernel/index.js";
 import { systemClock } from "./util/clock.js";
@@ -91,8 +91,8 @@ async function main() {
     else if (command === "report") {
       if (arg && (arg !== "--run" || !options[0])) throw new Error("Usage: orc report [--run id]");
       const runId = arg === "--run" ? options[0] : undefined;
-      await writeReport(db, config.dataDir, runId);
-      console.log(report(db, runId));
+      await writeReport(db, config.dataDir, runId, providerAuthEnvNames(config));
+      console.log(report(db, runId, providerAuthEnvNames(config)));
     } else if (command === "requeue" || command === "park" || command === "cancel") {
       if (!arg) throw new Error(`${command} requires a task id`);
       const sessions =
@@ -126,7 +126,7 @@ async function main() {
       const deadline = new Date(systemClock.now());
       deadline.setHours(hour!, minute!, 0, 0);
       if (deadline.getTime() <= systemClock.now()) deadline.setDate(deadline.getDate() + 1);
-      const server = dashboard(db, config.web.port);
+      const server = dashboard(db, config.web.port, providerAuthEnvNames(config));
       try {
         await runQueue(db, kernel, client, slots, config, systemClock, deadline.getTime());
       } finally {

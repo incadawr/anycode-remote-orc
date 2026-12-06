@@ -4,7 +4,7 @@ import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { Config } from "../config.js";
+import { providerAuthEnvNames, type Config } from "../config.js";
 import { Kernel, type Guard, type Phase } from "../kernel/index.js";
 import type { Clock } from "../util/clock.js";
 import { SessionsClient } from "../anycode/client.js";
@@ -193,7 +193,14 @@ export class Pipeline {
         throw new Error("run stopped or fenced");
       let approvals: number;
       try {
-        approvals = await approvePending(this.client, this.kernel, remote, role, this.config.approvals);
+        approvals = await approvePending(
+          this.client,
+          this.kernel,
+          remote,
+          role,
+          this.config.approvals,
+          providerAuthEnvNames(this.config),
+        );
       } catch (error) {
         if (error instanceof NeedsHumanError) this.kernel.park(guard, "needs_human");
         throw error;

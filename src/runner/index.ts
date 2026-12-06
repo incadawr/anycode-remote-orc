@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import type { Config } from "../config.js";
+import { providerAuthEnvNames, type Config } from "../config.js";
 import { Kernel, type Guard, type Phase } from "../kernel/index.js";
 import type { Clock } from "../util/clock.js";
 import type { Slots } from "../slots/index.js";
@@ -180,7 +180,7 @@ async function runQueueLocked(
     await Promise.all([...active.values()]);
   }
   db.prepare("UPDATE run SET ended_at = ? WHERE id = ?").run(clock.now(), runId);
-  await writeReport(db, config.dataDir);
+  await writeReport(db, config.dataDir, undefined, providerAuthEnvNames(config));
   return runId;
 }
 

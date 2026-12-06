@@ -80,6 +80,9 @@ export const configSchema = z.object({
   web: z.object({ port: z.number().int().min(1).max(65535).default(8080) }).prefault({}),
 });
 export type Config = z.infer<typeof configSchema>;
+export function providerAuthEnvNames(config: Config): string[] {
+  return config.providers.flatMap((provider) => (provider.probe?.authEnv ? [provider.probe.authEnv] : []));
+}
 function merge(a: unknown, b: unknown): unknown {
   if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) || Array.isArray(b)) return b;
   const result: Record<string, unknown> = { ...a };

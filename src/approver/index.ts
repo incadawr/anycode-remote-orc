@@ -4,10 +4,11 @@ import type { Kernel } from "../kernel/index.js";
 
 export class NeedsHumanError extends Error {}
 
-export function scrubSummary(input: string): string {
+export function scrubSummary(input: string, authEnvNames: readonly string[] = []): string {
   let value = input;
-  for (const secret of Object.values(process.env))
-    if (secret && secret.length >= 4) value = value.split(secret).join("[redacted]");
+  for (const [name, secret] of Object.entries(process.env))
+    if ((/KEY|TOKEN|SECRET|PASSWORD|AUTH/i.test(name) || authEnvNames.includes(name)) && secret && secret.length >= 4)
+      value = value.split(secret).join("[redacted]");
   return value
     .replace(/\b(?:sk|pk|api|token|key|secret)[-_][A-Za-z0-9._-]{8,}\b/gi, "[redacted]")
     .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [redacted]")
@@ -15,10 +16,10 @@ export function scrubSummary(input: string): string {
     .slice(0, 1000);
 }
 
-export function scrubApprovalEvent(data: string): string {
+export function scrubApprovalEvent(data: string, authEnvNames: readonly string[] = []): string {
   try {
     const event = JSON.parse(data) as Record<string, unknown>;
-    if (typeof event.summary === "string") event.summary = scrubSummary(event.summary);
+    if (typeof event.summary === "string") event.summary = scrubSummary(event.summary, authEnvNames);
     return JSON.stringify(event);
   } catch {
     return "[invalid approval event]";
@@ -31,6 +32,7 @@ export async function approvePending(
   sessionId: string,
   role: "executor" | "reviewer",
   rules: Config["approvals"],
+  authEnvNames: readonly string[] = [],
 ): Promise<number> {
   const { approvals } = await client.call<{
     approvals: Array<{ approvalId: string; tool: string; description: string; answerable: boolean }>;
@@ -52,7 +54,7 @@ export async function approvePending(
         /* The runner still parks the attempt. */
       }
     }
-    const summary = scrubSummary(approval.description);
+    const summary = scrubSummary(approval.description, authEnvNames);
     kernel.recordApproval(
       sessionId,
       approval.approvalId,
