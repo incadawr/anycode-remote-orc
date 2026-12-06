@@ -6,7 +6,7 @@ import { SessionsClient } from '../../src/anycode/client.js';
 import { FakeSessions } from './index.js';
 import { openDb } from '../../src/kernel/db.js';
 import { Kernel } from '../../src/kernel/index.js';
-import { ensureSession, sendStep } from '../../src/pipeline/session.js';
+import { closeOrphans, ensureSession, sendStep } from '../../src/pipeline/session.js';
 import { approvePending } from '../../src/approver/index.js';
 
 it('uses MCP, deduplicates messages and refreshes a rotated token', async () => {
@@ -25,6 +25,23 @@ it('uses MCP, deduplicates messages and refreshes a rotated token', async () => 
     await fake.rotate();
     expect((await client.call<{sessions: unknown[]}>('list_sessions')).sessions).toHaveLength(1);
   } finally { await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('retries unresolved creation and closes idle unreferenced instance sessions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orc-orphans-')); const discovery = join(dir, 'discovery');
+  const fake = new FakeSessions(discovery, async () => 'ok', ['/slot']); const client = new SessionsClient(discovery); const db = openDb(':memory:');
+  const kernel = new Kernel(db, { now: () => 1, sleep: async () => {} }, 'test-instance');
+  try {
+    db.prepare("INSERT INTO task (id, title, body_md, lease, state, created_at, updated_at) VALUES ('t', 'T', '', 1, 'running', 0, 0)").run();
+    db.prepare("INSERT INTO attempt (id, task_id, n, lease, phase, started_at, phase_since) VALUES ('a', 't', 1, 1, 'executing', 0, 0)").run();
+    const guard = { attemptId: 'a', lease: 1, expectedPhase: 'executing' as const }; const intent = kernel.sessionIntent(guard, 'executor', 'core'); kernel.markCreating(guard, intent.id);
+    await fake.start(); await client.call('create_session', { workspace: '/slot', handle: `${kernel.handlePrefix}orphan` });
+    const sessionId = await ensureSession(kernel, client, guard, 'executor', { engine: 'core' }, '/slot');
+    await closeOrphans(kernel, client);
+    const sessions = (await client.call<{sessions: Array<{sessionId: string}>}>('list_sessions')).sessions;
+    expect(sessions.map(s => s.sessionId)).toEqual([sessionId]);
+    expect(db.prepare("SELECT count(*) AS n FROM event WHERE type = 'orphan_closed'").get()).toMatchObject({ n: 1 });
+  } finally { db.close(); await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 it('denies unmatched and human-only approvals and journals the outcomes', async () => {

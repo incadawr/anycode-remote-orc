@@ -48,18 +48,23 @@ async function main() {
     } else if (command === 'run') {
       const argList = [arg, ...options].filter((x): x is string => !!x); const index = argList.indexOf('--until'); const until = index >= 0 ? argList[index + 1] : config.run.until;
       if (!until || !/^([01]\d|2[0-3]):[0-5]\d$/.test(until)) throw new Error('Invalid --until time');
-      const [hour, minute] = until.split(':').map(Number); const deadline = new Date(); deadline.setHours(hour!, minute!, 0, 0); if (deadline.getTime() <= Date.now()) deadline.setDate(deadline.getDate() + 1);
+      const [hour, minute] = until.split(':').map(Number); const deadline = new Date(systemClock.now()); deadline.setHours(hour!, minute!, 0, 0); if (deadline.getTime() <= systemClock.now()) deadline.setDate(deadline.getDate() + 1);
       const paths = await slots.init(); paths.forEach((p, i) => kernel.registerSlot(`slot-${i + 1}`, p));
       await closeOrphans(kernel, client); const server = dashboard(db, config.web.port);
       const pipeline = new Pipeline(db, kernel, client, slots, config, systemClock); const active = new Map<string, Promise<void>>();
-      const start = (id: string) => { if (!active.has(id)) { const promise = pipeline.run(id).catch(e => kernel.journal('pipeline_error', { attemptId: id, error: String(e) })).finally(() => active.delete(id)); active.set(id, promise); } };
+      const nextEligible = new Map<string, number>(); const doctor = new Doctor(db, systemClock, config); let nextProbe = 0;
+      const start = (id: string) => { if (!active.has(id) && (nextEligible.get(id) ?? 0) <= systemClock.now()) { const promise = pipeline.run(id).catch(e => kernel.journal('pipeline_error', { attemptId: id, error: String(e) })).finally(() => { active.delete(id); nextEligible.set(id, systemClock.now() + 1000); }); active.set(id, promise); } };
       const recovered = db.prepare("SELECT id FROM attempt WHERE phase NOT IN ('done','failed')").all() as Array<{ id: string }>;
       for (const attempt of recovered) start(attempt.id);
       try {
-        while (Date.now() < deadline.getTime()) {
+        while (systemClock.now() < deadline.getTime()) {
+          if (systemClock.now() >= nextProbe) { await doctor.probeAll(); nextProbe = systemClock.now() + config.limits.probeIntervalSec * 1000; }
+          const outstanding = db.prepare("SELECT id FROM attempt WHERE phase NOT IN ('done','failed') ORDER BY started_at").all() as Array<{ id: string }>;
+          for (const attempt of outstanding) if (active.size < Math.min(config.run.maxParallel, config.slots.count)) start(attempt.id);
           const queued = db.prepare("SELECT id FROM task WHERE state = 'queued' ORDER BY priority DESC, created_at").all() as Array<{ id: string }>;
-          for (const task of queued) { if (active.size >= Math.min(config.run.maxParallel, config.slots.count)) break; const attempt = kernel.startAttempt(task.id); if (attempt) start(attempt.attemptId); }
-          if (!active.size) break;
+          const unhealthy = db.prepare("SELECT id FROM provider WHERE state = 'down'").all() as Array<{ id: string }>;
+          for (const task of queued) { if (systemClock.now() >= deadline.getTime() || active.size >= Math.min(config.run.maxParallel, config.slots.count) || unhealthy.some(p => p.id === config.roles.executor.provider)) break; const attempt = kernel.startAttempt(task.id); if (attempt) start(attempt.attemptId); }
+          if (!active.size && !outstanding.length) break;
           await Promise.race([...active.values(), systemClock.sleep(1000)]);
         }
         if (active.size) {

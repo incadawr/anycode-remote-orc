@@ -52,7 +52,7 @@ export class FakeSessions {
     const id = String(args.sessionId ?? '');
     const session = this.sessions.get(id);
     switch (name) {
-      case 'list_sessions': return { sessions: [...this.sessions.values()] };
+      case 'list_sessions': return { sessions: [...this.sessions.values()].map(s => ({ ...s, state: s.running ? 'running' : 'idle' })) };
       case 'list_agent_projects': return { projects: this.projects.map(path => ({ path })) };
       case 'create_session': {
         const row: Session = { sessionId: randomUUID(), workspace: String(args.workspace), running: false };
@@ -70,7 +70,7 @@ export class FakeSessions {
         session.running = true;
         void this.script(session, String(args.payload)).then(answer => {
           if (answer !== undefined) { msg.state = 'done'; msg.result = { publicAnswer: answer, terminalReason: 'completed' }; session.latestResult = msg.result; session.running = false; }
-        });
+        }).catch(error => { msg.state = 'done'; msg.result = { publicAnswer: String(error), terminalReason: 'failed' }; session.latestResult = msg.result; session.running = false; });
         return { state: 'acknowledged', envelope: { messageId } };
       }
       case 'get_message_status': return this.messages.get(String(args.messageId)) ?? { state: 'unknown' };

@@ -28,8 +28,12 @@ export class Pipeline {
   private move(a: Attempt, phase: Phase, reason: string): void { if (!this.kernel.transition(this.guard(a), phase, reason)) throw new Error('Rejected transition'); }
   private async turn(a: Attempt, role: 'executor' | 'reviewer', step: string, prompt: string): Promise<string> {
     const guard = this.guard(a); const config = this.config.roles[role];
+    const health = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(config.provider) as { state: string } | undefined;
+    if (health?.state === 'down') { this.move(a, 'suspended', 'provider down'); throw new Error('provider suspended'); }
     const remote = await ensureSession(this.kernel, this.client, guard, role, config, a.path);
     const local = this.kernel.sessionIntent(guard, role, config.engine, config.model).id;
+    const revivals = this.db.prepare("SELECT COUNT(*) AS n FROM event WHERE attempt_id = ? AND type = 'transition' AND json_extract(data_json, '$.from') = 'suspended'").get(a.id) as { n: number };
+    if (revivals.n && this.db.prepare('SELECT key FROM message_intent WHERE attempt_id = ? AND step = ?').get(a.id, step)) { step = `${step}-revive-${revivals.n}`; prompt = `Continue the previous task.\n\n${prompt}`; }
     let message = await sendStep(this.kernel, this.client, guard, local, remote, step, prompt, 'next_turn');
     let since = this.clock.now(); let hardSince = since; let soft = false;
     let fingerprint = `${await git(a.path, 'rev-parse', 'HEAD')}\n${await git(a.path, 'status', '--porcelain', '--untracked-files=all')}`;
@@ -52,7 +56,11 @@ export class Pipeline {
         }
         await this.clock.sleep(100); continue;
       }
-      if (result.status !== 'done' || result.latestResult?.terminalReason !== 'completed') throw new Error(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
+      if (result.status !== 'done' || result.latestResult?.terminalReason !== 'completed') {
+        const provider = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(config.provider) as { state: string } | undefined;
+        if (provider?.state === 'down') { this.move(a, 'suspended', 'provider down'); throw new Error('provider suspended'); }
+        throw new Error(`Turn ended: ${result.status}/${result.latestResult?.terminalReason ?? 'unknown'}`);
+      }
       return result.latestResult.publicAnswer ?? '';
     }
   }
@@ -62,6 +70,15 @@ export class Pipeline {
       const profile = this.config.checks[a.checks_profile];
       if (!profile) { this.kernel.park(g, 'unknown_checks_profile'); return; }
       if (a.phase === 'slot_wait') { this.move(a, 'preparing', 'slot allocated'); continue; }
+      if (a.phase === 'suspended') {
+        const event = this.db.prepare("SELECT data_json FROM event WHERE attempt_id = ? AND type = 'transition' AND json_extract(data_json, '$.to') = 'suspended' ORDER BY id DESC LIMIT 1").get(a.id) as { data_json: string } | undefined;
+        const previous = event ? (JSON.parse(event.data_json) as { from: Phase }).from : undefined;
+        if (previous !== 'executing' && previous !== 'reviewing') throw new Error('Unknown suspended phase');
+        const provider = this.config.roles[previous === 'executing' ? 'executor' : 'reviewer'].provider;
+        const health = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(provider) as { state: string } | undefined;
+        if (health?.state !== 'up') return;
+        this.move(a, previous, 'provider recovered'); continue;
+      }
       if (a.phase === 'preparing') {
         const prepared = await this.slots.prepare(a.path, a.task_id, a.n);
         this.kernel.setPrepared(g, prepared.baseSha, prepared.branch); this.move(a, 'executing', 'slot prepared'); continue;

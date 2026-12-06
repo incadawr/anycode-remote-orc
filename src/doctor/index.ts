@@ -11,11 +11,13 @@ export class Doctor {
   async probe(provider: Config['providers'][number]): Promise<Health> {
     if (!provider.probe) return 'unknown';
     let result: Health;
+    const request = new AbortController(); const timer = new AbortController();
+    void this.clock.sleep(10_000, timer.signal).then(() => { if (!timer.signal.aborted) request.abort(); });
     try {
       const key = provider.probe.authEnv ? process.env[provider.probe.authEnv] : undefined;
-      const response = await fetch(provider.probe.url, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(10_000) });
+      const response = await fetch(provider.probe.url, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: request.signal });
       result = response.ok ? 'up' : response.status === 401 || response.status === 403 ? 'needs_owner' : response.status === 429 ? 'throttled' : 'down';
-    } catch { result = 'down'; }
+    } catch { result = 'down'; } finally { timer.abort(); }
     const now = this.clock.now();
     const previous = this.db.prepare('SELECT state FROM provider WHERE id = ?').get(provider.id) as { state: string } | undefined;
     if (result === 'up' && previous?.state === 'down') {

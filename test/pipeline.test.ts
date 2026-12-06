@@ -11,6 +11,7 @@ import { Slots } from '../src/slots/index.js';
 import { Pipeline } from '../src/pipeline/index.js';
 import { configSchema } from '../src/config.js';
 import { systemClock } from '../src/util/clock.js';
+import { ensureSession, sendStep } from '../src/pipeline/session.js';
 
 it('executes a task, verifies checks and accepts a review on the commit', async () => {
   const root = await mkdtemp(join(tmpdir(), 'orc-pipeline-')); const repo = join(root, 'repo'); await mkdir(repo);
@@ -76,5 +77,137 @@ it('parks a repeated check failure while an independent task can complete', asyn
     await pipeline.run(kernel.startAttempt('bad')!.attemptId); await pipeline.run(kernel.startAttempt('good')!.attemptId);
     expect(db.prepare('SELECT state, rework_used FROM task WHERE id = ?').get('bad')).toMatchObject({ state: 'parked', rework_used: 1 });
     expect(db.prepare('SELECT state FROM task WHERE id = ?').get('good')).toMatchObject({ state: 'ready' });
+  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('suspends work during provider outage and resumes without an infra retry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-outage-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [{ name: 'check', cmd: 'test -f result' }] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async (session, prompt) => {
+    if (prompt.startsWith('Review commit')) return '```json\n{"verdict":"APPROVE","findings":[]}\n```';
+    await writeFile(join(session.workspace, 'result'), 'done'); git(session.workspace, 'add', 'result'); git(session.workspace, 'commit', '-m', 'Implement'); return 'done';
+  }, [path!]);
+  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    db.prepare("INSERT INTO provider (id, state) VALUES ('p', 'down')").run();
+    const guard = kernel.startAttempt('a')!; const pipeline = new Pipeline(db, kernel, client, slots, config, systemClock);
+    await expect(pipeline.run(guard.attemptId)).rejects.toThrow('provider suspended');
+    expect(db.prepare('SELECT phase FROM attempt WHERE id = ?').get(guard.attemptId)).toMatchObject({ phase: 'suspended' });
+    db.prepare("UPDATE provider SET state = 'up' WHERE id = 'p'").run(); await pipeline.run(guard.attemptId);
+    expect(db.prepare('SELECT state, infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready', infra_retries_used: 0 });
+  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('steers a hanging turn, cancels and parks on a second hard timeout', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-timeout-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, limits: { turnSoftMin: 0.001, turnHardMin: 0.003 }, checks: { default: { commands: [] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async () => undefined, [path!]); let now = 0;
+  const clock = { now: () => now, sleep: async (ms: number) => { now += ms; } };
+  const db = openDb(':memory:'); const kernel = new Kernel(db, clock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    const guard = kernel.startAttempt('a')!;
+    await expect(new Pipeline(db, kernel, client, slots, config, clock).run(guard.attemptId)).rejects.toThrow('hard_timeout');
+    expect(db.prepare('SELECT state, infra_retries_used FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'parked', infra_retries_used: 1 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM message_intent WHERE mode = 'steer'").get()).toMatchObject({ n: 1 });
+  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('rejects a commit that changes a protected path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-protected-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [], protectedPaths: ['seed'] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async session => { await writeFile(join(session.workspace, 'seed'), 'changed'); git(session.workspace, 'add', 'seed'); git(session.workspace, 'commit', '-m', 'Change seed'); return 'done'; }, [path!]);
+  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    const guard = kernel.startAttempt('a')!; await new Pipeline(db, kernel, client, slots, config, systemClock).run(guard.attemptId);
+    expect(db.prepare('SELECT state FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'parked' });
+    expect(db.prepare('SELECT end_reason FROM attempt WHERE id = ?').get(guard.attemptId)).toMatchObject({ end_reason: 'protected_path' });
+    expect(db.prepare('SELECT count(*) AS n FROM review').get()).toMatchObject({ n: 0 });
+  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('runs three independent tasks concurrently on separate slots', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-parallel-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 3 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [{ name: 'check', cmd: 'test -f result' }] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 3, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const paths = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async (session, prompt) => {
+    if (prompt.startsWith('Review commit')) return '```json\n{"verdict":"APPROVE","findings":[]}\n```';
+    await writeFile(join(session.workspace, 'result'), 'done'); git(session.workspace, 'add', 'result'); git(session.workspace, 'commit', '-m', 'Implement'); return 'done';
+  }, paths);
+  const db = openDb(':memory:'); const kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start(); paths.forEach((path, i) => kernel.registerSlot(`slot-${i + 1}`, path));
+    for (const id of ['a', 'b', 'c']) kernel.importTask({ id, title: id, body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    const attempts = ['a', 'b', 'c'].map(id => kernel.startAttempt(id)!); const pipeline = new Pipeline(db, kernel, client, slots, config, systemClock);
+    await Promise.all(attempts.map(a => pipeline.run(a.attemptId)));
+    expect(db.prepare("SELECT count(*) AS n FROM task WHERE state = 'ready'").get()).toMatchObject({ n: 3 });
+    expect(db.prepare("SELECT count(*) AS n FROM review r JOIN attempt a ON a.id = r.attempt_id WHERE r.verdict = 'APPROVE' AND r.sha = a.head_sha").get()).toMatchObject({ n: 3 });
+  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('reconciles an in-flight turn after reopening the database without resending', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-restart-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [{ name: 'check', cmd: 'test -f result' }] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async (session, prompt) => {
+    if (prompt.startsWith('Review commit')) return '```json\n{"verdict":"APPROVE","findings":[]}\n```';
+    await writeFile(join(session.workspace, 'result'), 'done'); git(session.workspace, 'add', 'result'); git(session.workspace, 'commit', '-m', 'Implement'); return 'done';
+  }, [path!]);
+  let db = openDb(join(root, 'state.db')); let kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    const start = kernel.startAttempt('a')!; expect(kernel.transition(start, 'preparing', 'allocated')).toBe(true);
+    const preparing = { ...start, expectedPhase: 'preparing' as const }; const prepared = await slots.prepare(path!, 'a', 1); kernel.setPrepared(preparing, prepared.baseSha, prepared.branch); kernel.transition(preparing, 'executing', 'prepared');
+    const executing = { ...start, expectedPhase: 'executing' as const }; const remote = await ensureSession(kernel, client, executing, 'executor', config.roles.executor, path!);
+    const local = kernel.sessionIntent(executing, 'executor', 'core').id;
+    const prompt = 'Work only in this directory. Do not modify protected paths: []. Commit the work with a clear message.\n\nA\n\nwork';
+    await sendStep(kernel, client, executing, local, remote, 'execute-0', prompt, 'next_turn'); db.close();
+    db = openDb(join(root, 'state.db')); kernel = new Kernel(db, systemClock, config.instance, config.checks);
+    await new Pipeline(db, kernel, client, slots, config, systemClock).run(start.attemptId);
+    expect(db.prepare('SELECT state FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready' });
+    expect(fake.deliveries).toHaveLength(2);
+  } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('resumes interrupted checks without rerunning a completed check on the same SHA', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'orc-check-resume-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git(repo, 'init', '-b', 'main'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(repo, 'seed'), 'seed'); git(repo, 'add', '.'); git(repo, 'commit', '-m', 'seed');
+  const config = configSchema.parse({ repo: { path: repo }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'discovery') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [{ name: 'check', cmd: 'test -f result' }] } }, dataDir: join(root, 'data') });
+  const slots = new Slots({ repoPath: repo, slotsDir: config.slots.dir, count: 1, baseBranch: 'main', branchPrefix: 'orc/', keepPaths: [] }); const [path] = await slots.init();
+  const fake = new FakeSessions(config.anycode.discoveryFile, async () => '```json\n{"verdict":"APPROVE","findings":[]}\n```', [path!]);
+  let db = openDb(join(root, 'state.db')); let kernel = new Kernel(db, systemClock, config.instance, config.checks); const client = new SessionsClient(config.anycode.discoveryFile);
+  try {
+    await fake.start(); kernel.registerSlot('slot-1', path!); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    const start = kernel.startAttempt('a')!; kernel.transition(start, 'preparing', 'allocated');
+    const prep = { ...start, expectedPhase: 'preparing' as const }; const prepared = await slots.prepare(path!, 'a', 1); kernel.setPrepared(prep, prepared.baseSha, prepared.branch); kernel.transition(prep, 'executing', 'prepared');
+    await writeFile(join(path!, 'result'), 'done'); git(path!, 'add', 'result'); git(path!, 'commit', '-m', 'Implement'); const sha = git(path!, 'rev-parse', 'HEAD');
+    const execution = { ...start, expectedPhase: 'executing' as const }; kernel.setHead(execution, sha); kernel.transition(execution, 'checking', 'executor complete');
+    kernel.recordCheck({ ...start, expectedPhase: 'checking' }, { sha, name: 'check', cmd: 'test -f result', exitCode: 0, durationMs: 1, logPath: join(root, 'check.log'), timedOut: false }); db.close();
+    db = openDb(join(root, 'state.db')); kernel = new Kernel(db, systemClock, config.instance, config.checks);
+    await new Pipeline(db, kernel, client, slots, config, systemClock).run(start.attemptId);
+    expect(db.prepare('SELECT state FROM task WHERE id = ?').get('a')).toMatchObject({ state: 'ready' });
+    expect(db.prepare("SELECT count(*) AS n FROM check_run WHERE name = 'check'").get()).toMatchObject({ n: 1 });
   } finally { await client.close(); await fake.close(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
