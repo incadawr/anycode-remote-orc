@@ -68,3 +68,18 @@ it('kills an interrupted check with its owner and reruns it after restart', asyn
     expect(result.prepare("SELECT count(*) AS n FROM check_run WHERE name = 'check'").get()).toMatchObject({ n: 1 }); result.close();
   } finally { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await fake.close(); await rm(root, { recursive: true, force: true, maxRetries: 5 }); }
 }, 60_000);
+
+it('shows help without config, writes reports, and parks when the session server is gone', async () => {
+  execFileSync(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.build.json'], { cwd: resolve('.'), stdio: 'pipe' });
+  const cli = resolve('dist/cli.js'); const root = await mkdtemp(join(tmpdir(), 'orc-cli-')); const data = join(root, 'data'); await mkdir(data);
+  try {
+    expect(execFileSync(process.execPath, [cli, '--help'], { cwd: root, encoding: 'utf8' })).toContain('Usage:');
+    await writeFile(join(root, 'orc.config.json'), JSON.stringify({ repo: { path: root }, slots: { dir: join(root, 'slots'), count: 1 }, anycode: { discoveryFile: join(root, 'missing') }, roles: { executor: { engine: 'core', provider: 'p' }, reviewer: { engine: 'core', provider: 'p' } }, checks: { default: { commands: [] } }, dataDir: data }));
+    const db = openDb(join(data, 'orc.db')); const kernel = new Kernel(db, systemClock); kernel.registerSlot('s', join(root, 'slot')); kernel.importTask({ id: 'a', title: 'A', body: 'work', priority: 1, deps: [], checksProfile: 'default' });
+    const a = kernel.startAttempt('a')!; kernel.transition(a, 'preparing', 'allocated'); kernel.transition({ ...a, expectedPhase: 'preparing' }, 'executing', 'prepared');
+    const guard = { ...a, expectedPhase: 'executing' as const }; const session = kernel.sessionIntent(guard, 'executor', 'core'); kernel.bindSession(guard, session.id, 'gone'); db.close();
+    execFileSync(process.execPath, [cli, 'park', 'a'], { cwd: root, stdio: 'pipe' });
+    execFileSync(process.execPath, [cli, 'report'], { cwd: root, stdio: 'pipe' }); expect(readFileSync(join(data, 'report.md'), 'utf8')).toContain('State: **parked**');
+    const result = openDb(join(data, 'orc.db')); expect(result.prepare("SELECT count(*) AS n FROM event WHERE type = 'session_cancel_failed'").get()).toMatchObject({ n: 1 }); result.close();
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 5 }); }
+}, 30_000);
