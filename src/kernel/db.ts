@@ -53,6 +53,11 @@ export function openDb(path: string): DatabaseSync {
       id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, until INTEGER NOT NULL, ended_at INTEGER,
       tokens_used INTEGER NOT NULL DEFAULT 0, usd_used REAL NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS message_intent (
+      key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id), attempt_id TEXT NOT NULL REFERENCES attempt(id),
+      lease INTEGER NOT NULL, step TEXT NOT NULL, payload TEXT NOT NULL, mode TEXT NOT NULL,
+      state TEXT NOT NULL, message_id TEXT, created_at INTEGER NOT NULL
+    );
   `);
   return db;
 }

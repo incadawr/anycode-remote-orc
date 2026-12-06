@@ -4,6 +4,9 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { SessionsClient } from '../../src/anycode/client.js';
 import { FakeSessions } from './index.js';
+import { openDb } from '../../src/kernel/db.js';
+import { Kernel } from '../../src/kernel/index.js';
+import { ensureSession, sendStep } from '../../src/pipeline/session.js';
 
 it('uses MCP, deduplicates messages and refreshes a rotated token', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orc-fake-'));
@@ -21,4 +24,25 @@ it('uses MCP, deduplicates messages and refreshes a rotated token', async () => 
     await fake.rotate();
     expect((await client.call<{sessions: unknown[]}>('list_sessions')).sessions).toHaveLength(1);
   } finally { await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('reconciles an existing session by deterministic handle after a lost response', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orc-reconcile-'));
+  const fake = new FakeSessions(join(dir, 'discovery.json'), async () => 'ok', ['/slot']);
+  const client = new SessionsClient(join(dir, 'discovery.json'));
+  const db = openDb(':memory:');
+  try {
+    db.prepare("INSERT INTO task (id, title, body_md, lease, state, created_at, updated_at) VALUES ('t', 'T', '', 1, 'running', 0, 0)").run();
+    db.prepare("INSERT INTO attempt (id, task_id, n, lease, phase, started_at, phase_since) VALUES ('a', 't', 1, 1, 'executing', 0, 0)").run();
+    const kernel = new Kernel(db, { now: () => 1, sleep: async () => {} });
+    const guard = { attemptId: 'a', lease: 1, expectedPhase: 'executing' as const };
+    const intent = kernel.sessionIntent(guard, 'executor', 'core');
+    await fake.start();
+    const created = await client.call<{sessionId: string}>('create_session', { workspace: '/slot', handle: intent.handle });
+    expect(await ensureSession(kernel, client, guard, 'executor', { engine: 'core' }, '/slot')).toBe(created.sessionId);
+    const first = await sendStep(kernel, client, guard, intent.id, created.sessionId, 'execute', 'work', 'next_turn');
+    expect(await sendStep(kernel, client, guard, intent.id, created.sessionId, 'execute', 'work', 'next_turn')).toBe(first);
+    expect(fake.deliveries).toHaveLength(1);
+    expect((await client.call<{sessions: unknown[]}>('list_sessions')).sessions).toHaveLength(1);
+  } finally { db.close(); await client.close(); await fake.close(); await rm(dir, { recursive: true, force: true }); }
 });
