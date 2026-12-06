@@ -1,0 +1,81 @@
+{
+  "instance": "orc-1",
+  "dataDir": "./data",
+  "repo": {
+    "path": "/srv/repo",
+    "baseBranch": "main",
+    "branchPrefix": "orc/"
+  },
+  "slots": {
+    "dir": "/srv/orc-slots",
+    "count": 3,
+    "keepPaths": [
+      "node_modules"
+    ]
+  },
+  "anycode": {
+    "discoveryFile": "/home/me/.local/share/anycode-server/communication.json"
+  },
+  "roles": {
+    "executor": {
+      "engine": "core",
+      "model": "executor-model",
+      "provider": "main"
+    },
+    "reviewer": {
+      "engine": "core",
+      "model": "reviewer-model",
+      "provider": "main"
+    }
+  },
+  "providers": [
+    {
+      "id": "main",
+      "probe": {
+        "url": "https://llm.example.invalid/v1/models",
+        "authEnv": "MAIN_API_KEY"
+      }
+    }
+  ],
+  "approvals": [
+    {
+      "match": {
+        "role": "reviewer",
+        "tool": "^(Read|Grep|Glob|LS)$"
+      },
+      "decision": "allow"
+    },
+    {
+      "match": {
+        "role": "executor"
+      },
+      "decision": "allow"
+    }
+  ],
+  "checks": {
+    "default": {
+      "commands": [
+        {
+          "name": "test",
+          "cmd": "npm test",
+          "timeoutMin": 20
+        }
+      ],
+      "protectedPaths": []
+    }
+  },
+  "limits": {
+    "maxRework": 2,
+    "maxInfraRetries": 1,
+    "turnSoftMin": 30,
+    "turnHardMin": 60
+  },
+  "run": {
+    "until": "07:30",
+    "maxParallel": 3,
+    "graceMin": 10
+  },
+  "web": {
+    "port": 8080
+  }
+}
